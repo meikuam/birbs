@@ -384,7 +384,7 @@ class AutomaticRunner:
         self.drinkers = [
             AutomaticDrinkerUpdater("pek", AutomaticDrinker(
                 autofill_status=True,
-                logging_status=False,
+                logging_status=True,
                 day_start_time=datetime.time(hour=9, minute=15),
                 day_end_time=datetime.time(hour=19, minute=0),
                 cooldown_period=datetime.timedelta(hours=1, minutes=0),
@@ -392,7 +392,7 @@ class AutomaticRunner:
             )),
             AutomaticDrinkerUpdater("pop", AutomaticDrinker(
                 autofill_status=True,
-                logging_status=False,
+                logging_status=True,
                 day_start_time=datetime.time(hour=9, minute=18),
                 day_end_time=datetime.time(hour=19, minute=0),
                 cooldown_period=datetime.timedelta(hours=2, minutes=0),
@@ -402,7 +402,7 @@ class AutomaticRunner:
         self.feeders = [
             AutomaticFeederUpdater("pek", AutomaticFeeder(
                 autofeed_status=True,
-                logging_status=False,
+                logging_status=True,
                 day_start_time=datetime.time(hour=9, minute=0),
                 day_end_time=datetime.time(hour=19, minute=0),
                 daily_feed_amount=3,
@@ -410,7 +410,7 @@ class AutomaticRunner:
             )),
             AutomaticFeederUpdater("pop", AutomaticFeeder(
                 autofeed_status=True,
-                logging_status=False,
+                logging_status=True,
                 day_start_time=datetime.time(hour=9, minute=5),
                 day_end_time=datetime.time(hour=18, minute=0),
                 daily_feed_amount=2,
