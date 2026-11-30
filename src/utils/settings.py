@@ -1,9 +1,9 @@
 import os
 from dotenv import load_dotenv
 
-from src.utils.utils import project_root
+from src.utils.common import project_root
 
-load_dotenv(project_root() / "docker/.env")
+load_dotenv(project_root() / ".env")
 
 postgres = {
     "host": os.environ.get("POSTGRES_HOST"),
@@ -21,4 +21,9 @@ fastapi = {
     "admin_password": os.environ.get("API_ADMIN_PASSWORD", "adminpassword1"),
     "secret": os.environ.get("API_SECRET", "SECRET"),
     "token_lifetime": 60*60*24*30  # 30 days lifetime
+}
+
+yandex = {
+    "address": os.environ.get("YANDEX_MAIL_ADDRESS", "admin@yandex.ru"),
+    "password": os.environ.get("YANDEX_MAIL_APP_PASSWORD", ""),
 }

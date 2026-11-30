@@ -13,12 +13,12 @@ class CameraTelegramLogging(metaclass=Singleton):
         self.camera_container = camera_container
         self.device_mapping = {
             "pop": {
-                "feeder": 0,
-                "drinker": 6
+                "feeder": 2,
+                "drinker": 8 # drinker 0
             },
             "pek": {
                 "feeder": 4,
-                "drinker": 2
+                "drinker": 6  # drinker 1
             }
         }
 

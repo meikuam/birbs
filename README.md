@@ -20,6 +20,7 @@ nand-sata-install
 ## 3. setup wifi
 
 ```
+sudo apt update && sudo apt install network-manager libxcb1 libgl1 libglx-mesa0 libxcb1 tzdata
 sudo nmcli dev wifi connect %yourwifissid% password '%yourwifipass%'
 
 nmcli connection modify %yourwifissid% connection.autoconnect yes
@@ -117,6 +118,10 @@ cd .arduino15/packages/builtin/tools/ctags/5.8-arduino11
 mv ctags orig.ctags
 ln -s /usr/bin/arduino-ctags ctags
 
+arduino-cli config init
+arduino-cli config add board_manager.additional_urls https://packages.trema.ru/package_trema_index.json
+arduino-cli core update-index
+
 arduino-cli core update-index
 arduino-cli core install arduino:avr
 arduino-cli lib install IRremote
@@ -131,12 +136,16 @@ arduino-cli config set library.enable_unsafe_install true
 
 #arduino-cli lib install --git-url https://github.com/tremaru/iarduino_I2C_connect.git
 
-arduino-cli lib install --git-url https://github.com/meikuam/iarduino_I2C_connect.git
+arduino-cli lib install --git-url  https://github.com/tremaru/iarduino_HC_SR04_tmr.git
+
+
+git@github.com:meikuam/iarduino_HC_SR04_tmr.git
+arduino-cli lib install --git-url https://github.com/meikuam/iarduino_HC_SR04_tmr.git
 
 
 # nano
-arduino-cli compile --fqbn arduino:avr:nano:cpu=atmega328old arduino_controller
-arduino-cli upload -p /dev/ttyUSB0 --fqbn arduino:avr:nano:cpu=atmega328old arduino_controller
+arduino-cli compile --fqbn arduino:avr:nano:cpu=atmega328old arduino/water_level_sensor_mk2
+arduino-cli upload -p /dev/ttyUSB0 --fqbn arduino:avr:nano:cpu=atmega328old arduino/water_level_sensor_mk2
 
 # mega
 arduino-cli compile --fqbn arduino:avr:mega:cpu=atmega2560 arduino_controller

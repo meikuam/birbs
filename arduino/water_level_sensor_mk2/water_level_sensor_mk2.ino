@@ -48,15 +48,13 @@ void loop() {
 
   water_level_sensor1.work(i);
   water_level_sensor2.work(!i);
-                   
-  device_register[0] = water_level_sensor1.distance();
-  device_register[1] = water_level_sensor2.distance();
-  // long distance1 = water_level_sensor1.distance();
-  // long distance2 = water_level_sensor2.distance();
-  // device_register[0] = (uint8_t) distance1;
-  // device_register[3] = distance2 & 0xFF;
-  // device_register[2] = (distance2 >> 8) & 0xFF;
-
-
   // delay(1); 
+  
+  if (i) {
+    device_register[0] = water_level_sensor1.distance();
+  } else {
+    device_register[1] = water_level_sensor2.distance();
+  }
+
+
 }
