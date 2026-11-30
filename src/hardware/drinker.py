@@ -38,7 +38,12 @@ class Drinker:
     def empty(self):
         self.in_valve.close()
         self.out_valve.open()
+        action_start = time.perf_counter()
         while not self.water_sensor.is_empty():
+            if time.perf_counter() > action_start + self.action_timeout:
+                logger.info(f"drinker {self.water_sensor.sensor_id} close")
+                self.out_valve.close()
+                raise TimeoutError()
             time.sleep(self.check_period)
             logger.info(f"drinker {self.water_sensor.sensor_id} not empty")
         self.out_valve.close()

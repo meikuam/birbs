@@ -35,7 +35,7 @@ class Birbs(metaclass=Singleton):
         self.pek_in_valve = Valve(self.servo0, 60, 145)
         self.pek_out_valve = Valve(self.servo2, 50, 120)
         self.pek_water_sensor = WaterSensor(self.water_level, 1, 80, 70)
-        self.pek_drinker = Drinker(self.pek_in_valve, self.pek_out_valve, self.pek_water_sensor, action_timeout=8)
+        self.pek_drinker = Drinker(self.pek_in_valve, self.pek_out_valve, self.pek_water_sensor, action_timeout=10)
 
         self.pop_in_valve = Valve(self.servo1, 60, 145)
         self.pop_out_valve = Valve(self.servo3, 50, 130)
