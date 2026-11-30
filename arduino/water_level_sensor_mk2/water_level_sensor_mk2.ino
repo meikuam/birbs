@@ -20,10 +20,11 @@ uint8_t pinEcho1 = 2;
 uint8_t pinTrig2 = 5;
 uint8_t pinEcho2 = 4;
 
-const uint16_t poll_time = 50; // период опроса, мс: датчик стреляет раз в poll_time. Минимум 50.
-const uint16_t MAX_VALID_MM = 300; // сырые значения выше этого = промах, не учитываем
-const uint8_t WIN = 3;   // окно фильтра: 5 замеров = 5 x poll_time = 1.0 с (больше сглаживание при редких замерах)
-const uint8_t BAND = 12; // полоса выбросов вокруг медианы, мм (квант таймера ~8.6 мм сохраняется)
+const uint16_t poll_time = 50;      // период опроса, мс: каждый датчик меряет раз в poll_time
+const uint16_t MIN_VALID_MM = 20;   // FIX: сырые значения ниже этого — промах/блик, не учитываем
+const uint16_t MAX_VALID_MM = 300;  // сырые значения выше этого — промах (библиотека отдаёт 4000)
+const uint8_t  WIN = 5;             // FIX: окно фильтра 5 замеров = 5 x 50 мс = 250 мс (WIN нечётный, >= 3)
+const uint8_t  BAND = 12;           // полоса выбросов вокруг медианы, мм (квант таймера ~8.6 мм)
 
 // Фильтр: окно из WIN последних образцов.
 // Медиана окна устойчива, пока аномальных значений меньше половины;
@@ -37,7 +38,9 @@ struct WaterFilter {
   uint16_t out = 0;
 
   void push(uint16_t v) {
-    if (v > MAX_VALID_MM) return; // промах (библиотека отдаёт 4000) - не трогать результат
+    // FIX: отсекаем и промахи сверху, и мусор снизу
+    if (v < MIN_VALID_MM || v > MAX_VALID_MM) return;
+
     if (n < WIN) {
       buf[n] = v;
       n++;
@@ -59,12 +62,14 @@ struct WaterFilter {
     long sum = 0;
     uint8_t cnt = 0;
     for (uint8_t i = 0; i < WIN; i++)
-      if (abs(a[i] - med) <= BAND) { sum += a[i]; cnt++; }
+      if (abs((int16_t)a[i] - med) <= BAND) { sum += a[i]; cnt++; }
     uint16_t target = (uint16_t)(sum / cnt);
 
     if (!valid) { out = target; valid = true; }
-    else out = (uint16_t)(((long)out + target) / 2); // IIR, alpha=0.5 (быстрее, ~0.1 с)
-    if (out > 255) out = 255; // регистрация 1 байт
+    // FIX: IIR alpha≈0.33 — чуть мягче, чем 0.5
+    else out = (uint16_t)(((uint32_t)out * 2 + target) / 3);
+
+    if (out > 255) out = 255; // регистр — 1 байт
   }
 };
 
@@ -99,20 +104,16 @@ void loop() {
 
   if (s1) {
     uint16_t raw = (uint16_t)water_level_sensor1.distance();
-    if (raw != lastRaw1) { // новое значение = получено новое эхо
-      lastRaw1 = raw;
-      filter1.push(raw);
-    }
+    lastRaw1 = raw;
+    filter1.push(raw);   // FIX: пушим каждый цикл, push() сам отбросит промах
   } else {
     uint16_t raw = (uint16_t)water_level_sensor2.distance();
-    if (raw != lastRaw2) {
-      lastRaw2 = raw;
-      filter2.push(raw);
-    }
+    lastRaw2 = raw;
+    filter2.push(raw);
   }
 
-  if (filter1.valid) device_register[0] = filter1.out;
-  if (filter2.valid) device_register[1] = filter2.out;
-  if (lastRaw1 != 65535) device_register[8] = lastRaw1 > 255 ? 255 : lastRaw1;
-  if (lastRaw2 != 65535) device_register[9] = lastRaw2 > 255 ? 255 : lastRaw2;
+  if (filter1.valid) device_register[0] = (uint8_t)filter1.out;
+  if (filter2.valid) device_register[1] = (uint8_t)filter2.out;
+  if (lastRaw1 != 65535) device_register[8] = lastRaw1 > 255 ? 255 : (uint8_t)lastRaw1;
+  if (lastRaw2 != 65535) device_register[9] = lastRaw2 > 255 ? 255 : (uint8_t)lastRaw2;
 }
