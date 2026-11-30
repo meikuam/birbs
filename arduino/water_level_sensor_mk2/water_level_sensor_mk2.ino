@@ -5,11 +5,13 @@
 
 const uint8_t device_address = 0x62;
 uint8_t device_register[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-bool device_register_mask[10] = {0, 0, 0, 0, 1, 1, 1, 1, 1, 1}; // master can write if values 1
+bool device_register_mask[10] = {0, 0, 0, 0, 1, 1, 1, 1, 0, 0}; // master can write if values 1
 
 /**
- * 0x0 - water level 1 (pop), мм, 0-255
- * 0x1 - water level 2 (pek), мм, 0-255
+ * 0x0 - water level 1 (pop), filtered, мм
+ * 0x1 - water level 2 (pek), filtered, мм
+ * 0x8 - sensor 1 last raw measurement (debug, read-only)
+ * 0x9 - sensor 2 last raw measurement (debug, read-only)
  */
 
 
@@ -19,14 +21,16 @@ uint8_t pinTrig2 = 5;
 uint8_t pinEcho2 = 4;
 
 const uint16_t poll_time = 50; // период опроса датчика, мс (минимум, который разрешает библиотека)
-const uint16_t MAX_VALID_MM = 300; // сырые значения выше этого = промах/отражение, не учитываем
+const uint16_t MAX_VALID_MM = 300; // сырые значения выше этого = промах, не учитываем
+const uint8_t WIN = 20;  // окно фильтра: 20 замеров = 1 с при 20 Гц
+const uint8_t BAND = 12; // полоса выбросов вокруг медианы, мм (квант таймера ~8.6 мм сохраняется)
 
-// Фильтр: окно из 5 последних образцов.
-// Результат = среднее из образцов в пределах ±25 мм от медианы окна.
-// Медиана режет выбросы (промахи эха), среднее сглаживает квантование таймера (~8.6 мм/тикс)
-// и даёт устойчивое значение между пороговыми точками.
+// Фильтр: окно из WIN последних образцов.
+// Медиана окна устойчива, пока аномальных значений меньше половины;
+// среднее берём по образцам в пределах ±BAND от медианы (режет спайки,
+// но сохраняет суб-квантовое сглаживание). Лёгкий IIR гасит остаточную «качку».
 struct WaterFilter {
-  uint16_t buf[5];
+  uint16_t buf[WIN];
   uint8_t n = 0;
   uint8_t pos = 0;
   bool valid = false;
@@ -34,26 +38,33 @@ struct WaterFilter {
 
   void push(uint16_t v) {
     if (v > MAX_VALID_MM) return; // промах (библиотека отдаёт 4000) - не трогать результат
-    if (n < 5) {
+    if (n < WIN) {
       buf[n] = v;
       n++;
-      if (n < 5) return;
+      if (n < WIN) return;
     } else {
       buf[pos] = v;
-      pos = (pos + 1) % 5;
+      pos = (pos + 1) % WIN;
     }
-    uint16_t a[5] = {buf[0], buf[1], buf[2], buf[3], buf[4]};
-    for (uint8_t i = 0; i < 4; i++)
-      for (uint8_t j = 0; j < 4 - i; j++)
-        if (a[j] > a[j + 1]) { uint16_t t = a[j]; a[j] = a[j + 1]; a[j + 1] = t; }
-    int16_t med = a[2];
+    // insertion sort копии окна
+    uint16_t a[WIN];
+    for (uint8_t i = 0; i < WIN; i++) a[i] = buf[i];
+    for (uint8_t i = 1; i < WIN; i++) {
+      uint16_t key = a[i];
+      uint8_t j = i;
+      while (j > 0 && a[j - 1] > key) { a[j] = a[j - 1]; j--; }
+      a[j] = key;
+    }
+    int16_t med = a[WIN / 2];
     long sum = 0;
     uint8_t cnt = 0;
-    for (uint8_t i = 0; i < 5; i++)
-      if (abs(a[i] - med) <= 25) { sum += a[i]; cnt++; }
-    out = (uint16_t)(sum / cnt);
-    if (out > 255) out = 255; // регистрация 1 байт, не даём обрезке выглядеть как валидный уровень
-    valid = true;
+    for (uint8_t i = 0; i < WIN; i++)
+      if (abs(a[i] - med) <= BAND) { sum += a[i]; cnt++; }
+    uint16_t target = (uint16_t)(sum / cnt);
+
+    if (!valid) { out = target; valid = true; }
+    else out = (uint16_t)((long)out * 4 + target) / 5; // IIR, alpha=0.25, ~0.2 с
+    if (out > 255) out = 255; // регистрация 1 байт
   }
 };
 
@@ -80,7 +91,7 @@ void setup() {
 
 void loop() {
   // Чередование: датчики стреляют по очереди, чтобы не ловить эхо друг друга.
-  // Слот 25 мс + период 50 мс = 20 замеров/с на датчик (вместо 10 при слотах 50/50 и периоде 100).
+  // Слот 25 мс + период 50 мс = 20 замеров/с на датчик.
   bool s1 = millis() % 50 < 25;
 
   water_level_sensor1.work(s1);
@@ -88,7 +99,7 @@ void loop() {
 
   if (s1) {
     uint16_t raw = (uint16_t)water_level_sensor1.distance();
-    if (raw != lastRaw1) { // новый замер (значение меняется только при получении эха)
+    if (raw != lastRaw1) { // новое значение = получено новое эхо
       lastRaw1 = raw;
       filter1.push(raw);
     }
@@ -100,8 +111,8 @@ void loop() {
     }
   }
 
-  // в регистр пишем только валидный отфильтрованный уровень; до момента, пока окно не заполнится,
-  // значение не трогаем (лучше старое, чем мусор 4000 -> 192)
   if (filter1.valid) device_register[0] = filter1.out;
   if (filter2.valid) device_register[1] = filter2.out;
+  if (lastRaw1 != 65535) device_register[8] = lastRaw1 > 255 ? 255 : lastRaw1;
+  if (lastRaw2 != 65535) device_register[9] = lastRaw2 > 255 ? 255 : lastRaw2;
 }

@@ -14,6 +14,10 @@ from src.hardware.birbs import Birbs
 
 birbs = Birbs()
 DRINKERS = {"pop": birbs.pop_drinker, "pek": birbs.pek_drinker}
+RAW = {
+    "pop": birbs.pop_water_sensor.water_level.raw1,
+    "pek": birbs.pek_water_sensor.water_level.raw2,
+}
 BUSY = {b: False for b in DRINKERS}
 
 PAGE = """<!DOCTYPE html>
@@ -22,6 +26,7 @@ PAGE = """<!DOCTYPE html>
   body { font-family: monospace; margin: 2rem auto; max-width: 480px; }
   .drinker { border: 1px solid #ccc; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
   .level { font-size: 1.8rem; font-weight: bold; }
+  .raw { color: #666; font-size: 0.85rem; }
 </style></head>
 <body>
 <h1>birbs water level</h1>
@@ -35,7 +40,7 @@ function cmd(b, a) {
 }
 for (const b of ["pop", "pek"]) {
   document.getElementById(b).innerHTML =
-    `<b>${b}</b> <span class="level" id="${b}_lv">?</span><br>` +
+    `<b>${b}</b> <span class="level" id="${b}_lv">?</span> <span class="raw" id="${b}_raw"></span><br>` +
     `<button onclick="cmd('${b}', 'fill')">fill</button> ` +
     `<button onclick="cmd('${b}', 'empty')">empty</button><br>` +
     `вход: <button onclick="cmd('${b}', 'in_open')">открыть</button> ` +
@@ -45,8 +50,10 @@ for (const b of ["pop", "pek"]) {
 }
 function tick() {
   fetch("/levels").then(r => r.json()).then(d => {
-    for (const b in d)
+    for (const b in d) {
       document.getElementById(b + "_lv").textContent = d[b].level + (d[b].busy ? " ..." : "");
+      document.getElementById(b + "_raw").textContent = "raw " + d[b].raw;
+    }
   });
 }
 tick();
@@ -89,7 +96,7 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/":
             self.reply(200, PAGE)
         elif self.path == "/levels":
-            data = {b: {"level": d.water_sensor.level, "busy": BUSY[b]} for b, d in DRINKERS.items()}
+            data = {b: {"level": d.water_sensor.level, "raw": RAW[b], "busy": BUSY[b]} for b, d in DRINKERS.items()}
             self.reply(200, json.dumps(data), **{"Cache-Control": "no-store"})
         else:
             self.reply(404, "not found")

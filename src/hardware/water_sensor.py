@@ -5,6 +5,8 @@ from adafruit_register.i2c_struct import Struct
 class WaterLevel:
     level1 = Struct(0x00, ">B")
     level2 = Struct(0x01, ">B")
+    raw1 = Struct(0x08, ">B")
+    raw2 = Struct(0x09, ">B")
 
     def __init__(self, i2c: i2c_device.I2CDevice, device_addr=0x62):
         self.i2c_device = i2c_device.I2CDevice(i2c, device_addr)
@@ -14,6 +16,10 @@ class WaterLevel:
             return self.level1
         elif i == 1:
             return self.level2
+        elif i == 2:
+            return self.raw1
+        elif i == 3:
+            return self.raw2
 
 
 class WaterSensor:
