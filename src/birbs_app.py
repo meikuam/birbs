@@ -11,7 +11,12 @@ AutomaticDrinkerUpdater / AutomaticFeederUpdater). Запускать ВМЕСТ
   * Ручное управление: выбор из 4 устройств, видео с его камеры,
     кнопки (кормушка: покормить/очистить, поилка: налить/слить),
     уровень воды + ошибки;
-  * Автоматика: редактирование параметров 4 апдейтеров + применить.
+  * Автоматика: редактирование параметров 4 апдейтеров + применить;
+  * Камеры: маппинг устройство -> /dev/videoN;
+  * История: снимки (папка history/images) + лог событий.
+
+Параметры автоматики и маппинг камер сохраняются в файл (config.json,
+BIRBS_CONFIG_FILE) и восстанавливаются при старте.
 """
 import sys
 sys.path.append('.')
@@ -31,8 +36,10 @@ from src.automatic.automatic_mail import (
     AutomaticRunner,
     AutomaticDrinker,
     AutomaticFeeder,
+    camera_mail_logging,
     history,
 )
+from src.automatic.config_store import save_config, load_config
 from src.web.auth import AuthState
 
 logger = logging.getLogger(name=__name__)
@@ -178,6 +185,71 @@ def apply_auto(payload: dict) -> dict:
     ok_keys = [k for k, v in result.items() if v == "ok"]
     if ok_keys:
         history.log(f"automation settings applied: {', '.join(sorted(ok_keys))}")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Конфиг в файле: автоматика + камеры (восстановление после перезагрузки)
+# ---------------------------------------------------------------------------
+def cameras_payload() -> dict:
+    return {key: dev["camera"] for key, dev in DEVICES.items()}
+
+
+def apply_cameras(mapping: dict) -> dict:
+    """Применить маппинг устройство -> камера. Возвращает {device: 'ok'|'...'}."""
+    result = {}
+    avail = set(container.device_ids())
+    # предложенный полный маппинг: текущий + поданные значения (поданные поверх)
+    proposed = {key: dev["camera"] for key, dev in DEVICES.items()}
+    for key, cam in (mapping or {}).items():
+        if key not in DEVICES:
+            result[key] = "unknown-device"
+            continue
+        try:
+            cam = int(cam)
+        except (TypeError, ValueError):
+            result[key] = "bad-value"
+            continue
+        if cam not in avail:
+            result[key] = "no-such-camera"
+            continue
+        proposed[key] = cam
+        result[key] = "ok"
+    # одна камера — максимум одному устройству (иначе V4L2-конфликт при стриме)
+    for key, v in result.items():
+        if v != "ok":
+            continue
+        cam = proposed[key]
+        conflict = [k for k, dev_cam in proposed.items() if k != key and dev_cam == cam]
+        if conflict:
+            result[key] = f"duplicate-camera (занята: {', '.join(conflict)})"
+    for key, v in result.items():
+        if v != "ok":
+            continue
+        birb, dev_type = key.split("_")
+        DEVICES[key]["camera"] = proposed[key]
+        # логирование автоматики (камера для фото) берёт тот же маппинг
+        camera_mail_logging.device_mapping.setdefault(birb, {})[dev_type] = proposed[key]
+    return result
+
+
+def save_all() -> None:
+    """Сохранить текущее состояние (автоматика + камеры) в файл конфига."""
+    save_config(settings.config["file"], auto=auto_payload(), cameras=cameras_payload())
+
+
+def load_and_apply() -> dict:
+    """Восстановить конфиг из файла при старте. Нет файла/битый — дефолты."""
+    data = load_config(settings.config["file"])
+    if data is None:
+        logger.info("config: file not found or unreadable — using defaults")
+        return {"loaded": False}
+    result = {"loaded": True, "auto": {}, "cameras": {}}
+    if isinstance(data.get("auto"), dict):
+        result["auto"] = apply_auto(data["auto"])
+    if isinstance(data.get("cameras"), dict):
+        result["cameras"] = apply_cameras(data["cameras"])
+    history.log(f"config loaded: auto={result['auto']} cameras={result['cameras']}")
     return result
 
 
@@ -376,13 +448,46 @@ async function saveAuto() {
   const res = document.getElementById("auto-result");
   const r = await api("/api/auto", { method: "POST",
     headers: { "Content-Type": "application/json" }, body: JSON.stringify(out) });
-  if (r.status === 200) { res.className = "result ok"; res.textContent = "применено"; }
+  if (r.status === 200) { res.className = "result ok"; res.textContent = "применено и сохранено в файл"; }
   else { res.className = "result bad"; res.textContent = "ошибка: " + (r.data.error || ("HTTP " + r.status)); }
+}
+
+async function loadCameras() {
+  const r = await api("/api/cameras");
+  const wrap = document.getElementById("camera-forms");
+  const avail = (r.data && r.data.available) || [];
+  const mapping = (r.data && r.data.mapping) || {};
+  wrap.innerHTML = "";
+  for (const [key, cam] of Object.entries(mapping)) {
+    const opts = avail.map(c =>
+      `<option value="${c}" ${Number(c) === Number(cam) ? "selected" : ""}>/dev/video${c}</option>`
+    ).join("");
+    const row = document.createElement("div");
+    row.className = "auto-card";
+    row.innerHTML = `<h3>${DEVICES[key].label}</h3>
+      <label>камера <select data-cam="${key}" style="width:160px">${opts}</select></label>`;
+    wrap.appendChild(row);
+  }
+}
+
+async function saveCameras() {
+  const out = {};
+  document.querySelectorAll("[data-cam]").forEach(s => { out[s.dataset.cam] = Number(s.value); });
+  const res = document.getElementById("cameras-result");
+  const r = await api("/api/cameras", { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(out) });
+  if (r.status === 200 && r.data.ok) { res.className = "result ok"; res.textContent = "сохранено в файл"; }
+  else {
+    res.className = "result bad";
+    const bad = r.data && r.data.result ? Object.entries(r.data.result).filter(([k, v]) => v !== "ok").map(([k, v]) => `${k}=${v}`).join(", ") : "";
+    res.textContent = "ошибка: " + (r.data && r.data.error ? r.data.error : (bad || ("HTTP " + r.status)));
+  }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("logout").onclick = async () => { await api("/logout", { method: "POST" }); location.href = "/"; };
   document.getElementById("save-auto").onclick = saveAuto;
+  document.getElementById("save-cameras").onclick = saveCameras;
   const devWrap = document.getElementById("devices");
   for (const [key, d] of Object.entries(DEVICES)) {
     const b = document.createElement("button");
@@ -391,6 +496,7 @@ document.addEventListener("DOMContentLoaded", () => {
     devWrap.appendChild(b);
   }
   loadAuto();
+  loadCameras();
   pick("pek_drinker");
 });
 """
@@ -416,6 +522,11 @@ document.addEventListener("DOMContentLoaded", () => {
     <h2>Автоматика <button id="save-auto" class="btn">применить</button></h2>
     <div id="auto-forms"></div>
     <div id="auto-result" class="result"></div>
+  </section>
+  <section class="panel">
+    <h2>Камеры <button id="save-cameras" class="btn">сохранить</button></h2>
+    <div id="camera-forms"></div>
+    <div id="cameras-result" class="result"></div>
   </section>
 </main>
 <script>__JS__</script>
@@ -587,6 +698,11 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif path.startswith("/history/image/"):
             self._history_image(path[len("/history/image/"):])
+        elif path == "/api/cameras":
+            self._send(200, {
+                "mapping": cameras_payload(),
+                "available": sorted(container.device_ids()),
+            })
         elif path == "/api/auto":
             self._send(200, auto_payload())
         elif path == "/api/devices":
@@ -626,7 +742,32 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(500, {"error": f"apply failed: {e}"})
                 return
+            # сохранили (автоматика + камеры) — переживёт перезагрузку
+            try:
+                save_all()
+            except Exception as e:
+                logger.error(f"config save failed: {e}")
             self._send(200, {"ok": True, "result": result, "state": auto_payload()})
+        elif path == "/api/cameras":
+            body = self._json()
+            if body is None:
+                self._send(400, {"error": "bad json"})
+                return
+            if not isinstance(body, dict) or not body:
+                self._send(400, {"error": "expected {device: camera_id}"})
+                return
+            result = apply_cameras(body)
+            if any(v == "ok" for v in result.values()):
+                try:
+                    save_all()
+                except Exception as e:
+                    logger.error(f"config save failed: {e}")
+                    history.log(f"cameras: {result} — ОШИБКА сохранения: {e}")
+                else:
+                    history.log(f"cameras mapping applied: {result}")
+            else:
+                history.log(f"cameras mapping rejected: {result}")
+            self._send(200, {"ok": any(v == "ok" for v in result.values()), "result": result, "mapping": cameras_payload()})
         elif path.startswith("/api/manual/"):
             self._manual(path[len("/api/manual/"):])
         else:
@@ -782,6 +923,13 @@ def main():
             "BIRBS_WEB_PASS / BIRBS_WEB_USER не заданы — используем значения по умолчанию. "
             "Для внешней сети ОБЯЗАТЕЛЬНО задай их в .env!"
         )
+
+    # восстановить конфиг (автоматика + камеры) из файла ДО старта автоматики
+    try:
+        loaded = load_and_apply()
+        logger.info(f"config: loaded={loaded['loaded']}")
+    except Exception as e:
+        logger.error(f"config load error (continuing with defaults): {e}")
 
     start_automation()
     server_cls = _make_server_class(Handler)

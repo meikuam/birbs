@@ -6,3 +6,4 @@
 .env
 .codebase-context/
 history/
+config.json

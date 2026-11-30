@@ -36,6 +36,11 @@ history = {
     "max_log_lines": int(os.environ.get("BIRBS_HISTORY_MAX_LOG_LINES", "2000")),
 }
 
+# Конфиг приложения (src/birbs_app.py): файл с параметрами автоматики и камер.
+config = {
+    "file": os.environ.get("BIRBS_CONFIG_FILE") or str(project_root() / "config.json"),
+}
+
 # Веб-морда (src/birbs_app.py): логин/пароль и автобан.
 # ВАЖНО для внешней сети: задай BIRBS_WEB_USER / BIRBS_WEB_PASS в .env.
 web = {
