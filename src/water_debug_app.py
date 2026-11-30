@@ -14,10 +14,10 @@ from src.hardware.birbs import Birbs
 
 birbs = Birbs()
 DRINKERS = {"pop": birbs.pop_drinker, "pek": birbs.pek_drinker}
-RAW = {
-    "pop": birbs.pop_water_sensor.water_level.raw1,
-    "pek": birbs.pek_water_sensor.water_level.raw2,
-}
+# Индексы сырых регистров: WaterLevel.level(i) -> 2 = 0x08 (pop), 3 = 0x09 (pek).
+# Важно: дескриптор Struct читает регистр в момент доступа, поэтому читать надо
+# в каждом запросе, а не один раз при импорте (иначе значение замораживается).
+RAW_IDX = {"pop": 2, "pek": 3}
 BUSY = {b: False for b in DRINKERS}
 
 PAGE = """<!DOCTYPE html>
@@ -96,7 +96,15 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/":
             self.reply(200, PAGE)
         elif self.path == "/levels":
-            data = {b: {"level": d.water_sensor.level, "raw": RAW[b], "busy": BUSY[b]} for b, d in DRINKERS.items()}
+            wl = birbs.water_level
+            data = {
+                b: {
+                    "level": d.water_sensor.level,
+                    "raw": wl.level(RAW_IDX[b])[0],  # свежее чтение регистра в каждом запросе
+                    "busy": BUSY[b],
+                }
+                for b, d in DRINKERS.items()
+            }
             self.reply(200, json.dumps(data), **{"Cache-Control": "no-store"})
         else:
             self.reply(404, "not found")

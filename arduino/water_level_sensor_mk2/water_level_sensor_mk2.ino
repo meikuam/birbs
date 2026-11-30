@@ -5,13 +5,13 @@
 
 const uint8_t device_address = 0x62;
 uint8_t device_register[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-bool device_register_mask[10] = {0, 0, 0, 0, 1, 1, 1, 1, 0, 0}; // master can write if values 1
+bool device_register_mask[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; // все регистры read-only: мастер ничего не пишет
 
 /**
  * 0x0 - water level 1 (pop), filtered, мм
  * 0x1 - water level 2 (pek), filtered, мм
- * 0x8 - sensor 1 last raw measurement (debug, read-only)
- * 0x9 - sensor 2 last raw measurement (debug, read-only)
+ * 0x8 - sensor 1: last raw measurement (read-only)
+ * 0x9 - sensor 2: last raw measurement (read-only)
  */
 
 
