@@ -37,7 +37,11 @@ for (const b of ["pop", "pek"]) {
   document.getElementById(b).innerHTML =
     `<b>${b}</b> <span class="level" id="${b}_lv">?</span><br>` +
     `<button onclick="cmd('${b}', 'fill')">fill</button> ` +
-    `<button onclick="cmd('${b}', 'empty')">empty</button>`;
+    `<button onclick="cmd('${b}', 'empty')">empty</button><br>` +
+    `вход: <button onclick="cmd('${b}', 'in_open')">открыть</button> ` +
+    `<button onclick="cmd('${b}', 'in_close')">закрыть</button><br>` +
+    `слив: <button onclick="cmd('${b}', 'out_open')">открыть</button> ` +
+    `<button onclick="cmd('${b}', 'out_close')">закрыть</button>`;
 }
 function tick() {
   fetch("/levels").then(r => r.json()).then(d => {
@@ -50,12 +54,24 @@ setInterval(tick, 300);
 </script></body></html>"""
 
 
+ACTIONS = {
+    "fill": lambda d: d.fill(),
+    "empty": lambda d: d.empty(),
+    "in_open": lambda d: d.in_valve.open(),
+    "in_close": lambda d: d.in_valve.close(),
+    "out_open": lambda d: d.out_valve.open(),
+    "out_close": lambda d: d.out_valve.close(),
+}
+
+
 def run(birb_id, action):
-    BUSY[birb_id] = True
     try:
-        getattr(DRINKERS[birb_id], action)()
+        ACTIONS[action](DRINKERS[birb_id])
+    except Exception as e:
+        print(f"{birb_id} {action} error: {e}")
     finally:
-        BUSY[birb_id] = False
+        if action in ("fill", "empty"):
+            BUSY[birb_id] = False
 
 
 class H(BaseHTTPRequestHandler):
@@ -80,13 +96,15 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parts = self.path.strip("/").split("/")
-        if len(parts) == 2 and parts[0] in DRINKERS and parts[1] in ("fill", "empty"):
+        if len(parts) == 2 and parts[0] in DRINKERS and parts[1] in ACTIONS:
             birb_id, action = parts
-            if BUSY[birb_id]:
-                self.reply(409, json.dumps({"ok": False, "error": f"{birb_id} is busy"}))
-            else:
-                threading.Thread(target=run, args=(birb_id, action), daemon=True).start()
-                self.reply(200, json.dumps({"ok": True, "msg": f"{birb_id} {action} started"}))
+            if action in ("fill", "empty"):
+                if BUSY[birb_id]:
+                    self.reply(409, json.dumps({"ok": False, "error": f"{birb_id} is busy"}))
+                    return
+                BUSY[birb_id] = True
+            threading.Thread(target=run, args=(birb_id, action), daemon=True).start()
+            self.reply(200, json.dumps({"ok": True, "msg": f"{birb_id} {action} started"}))
         else:
             self.reply(404, "not found")
 
