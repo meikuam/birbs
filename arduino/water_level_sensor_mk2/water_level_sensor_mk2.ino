@@ -22,7 +22,7 @@ uint8_t pinEcho2 = 4;
 
 const uint16_t poll_time = 50; // период опроса датчика, мс (минимум, который разрешает библиотека)
 const uint16_t MAX_VALID_MM = 300; // сырые значения выше этого = промах, не учитываем
-const uint8_t WIN = 20;  // окно фильтра: 20 замеров = 1 с при 20 Гц
+const uint8_t WIN = 8;   // окно фильтра: 8 замеров = 0.4 с при 20 Гц (быстрее догоняет набор уровня)
 const uint8_t BAND = 12; // полоса выбросов вокруг медианы, мм (квант таймера ~8.6 мм сохраняется)
 
 // Фильтр: окно из WIN последних образцов.
@@ -63,7 +63,7 @@ struct WaterFilter {
     uint16_t target = (uint16_t)(sum / cnt);
 
     if (!valid) { out = target; valid = true; }
-    else out = (uint16_t)((long)out * 4 + target) / 5; // IIR, alpha=0.25, ~0.2 с
+    else out = (uint16_t)(((long)out + target) / 2); // IIR, alpha=0.5 (быстрее, ~0.1 с)
     if (out > 255) out = 255; // регистрация 1 байт
   }
 };
