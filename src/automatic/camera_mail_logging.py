@@ -11,9 +11,10 @@ from src.camera.common import ReadFrameException
 
 class CameraMailLogging(metaclass=Singleton):
 
-    def __init__(self, camera_container: CameraStreamsContianer, device_mapping: dict):
+    def __init__(self, camera_container: CameraStreamsContianer, device_mapping: dict, history=None):
         self.camera_container = camera_container
         self.device_mapping = device_mapping
+        self.history = history
 
 
 
@@ -42,12 +43,21 @@ class CameraMailLogging(metaclass=Singleton):
         alt_text: str = None
     ):
         frame = self.get_frame_from_stream(birb_id=birb_id, device_type=device_type)
+        note = alt_text or "frame"
         if frame is not None:
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             send_message(image_array=frame, message=alt_text)
         else:
+            note = f"{note} (no image)"
             if alt_text:
                 send_message(message=f"{birb_id}, {device_type}: {alt_text}")
+        # история (папка + лог) независимо от того, ушла ли почта
+        if self.history is not None:
+            self.history.log(f"{birb_id} {device_type}: {note}")
+            if frame is not None:
+                self.history.save_image(frame, f"{birb_id}-{device_type}")
 
     async def log_message(self, text: str = None):
         send_message(message=text)
+        if self.history is not None and text:
+            self.history.log(text)

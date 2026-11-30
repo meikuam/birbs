@@ -10,13 +10,21 @@ from src.automatic.common import AutomaticUpdater, TriggerState, TimeTrigger
 from src.automatic.busy import try_acquire, release
 from src.camera.container import CameraStreamsContianer
 from src.automatic.camera_mail_logging import CameraMailLogging
+from src.automatic.history import History
 from src.hardware.birbs import Birbs
+from src.utils import settings
 
 logger = logging.getLogger(name=__name__)
 
 
 birbs = Birbs()
 camera_container = CameraStreamsContianer()
+# История автоматики: <dir>/images/*.jpg + <dir>/history.log (папка/ретеншн — settings)
+history = History(
+    base_dir=settings.history["dir"],
+    max_images=settings.history["max_images"],
+    max_log_lines=settings.history["max_log_lines"],
+)
 camera_mail_logging = CameraMailLogging(
     camera_container,
     device_mapping={
@@ -28,7 +36,9 @@ camera_mail_logging = CameraMailLogging(
             "feeder": 4,
             "drinker": 6  # drinker 1
         }
-    })
+    },
+    history=history,
+)
 
 
 

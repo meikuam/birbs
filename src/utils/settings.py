@@ -28,6 +28,14 @@ yandex = {
     "password": os.environ.get("YANDEX_MAIL_APP_PASSWORD", ""),
 }
 
+# История автоматики (src/birbs_app.py): папка и ретеншн.
+# Папка: <dir>/images/*.jpg + <dir>/history.log
+history = {
+    "dir": os.environ.get("BIRBS_HISTORY_DIR") or str(project_root() / "history"),
+    "max_images": int(os.environ.get("BIRBS_HISTORY_MAX_IMAGES", "200")),
+    "max_log_lines": int(os.environ.get("BIRBS_HISTORY_MAX_LOG_LINES", "2000")),
+}
+
 # Веб-морда (src/birbs_app.py): логин/пароль и автобан.
 # ВАЖНО для внешней сети: задай BIRBS_WEB_USER / BIRBS_WEB_PASS в .env.
 web = {

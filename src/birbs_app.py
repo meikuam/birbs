@@ -31,6 +31,7 @@ from src.automatic.automatic_mail import (
     AutomaticRunner,
     AutomaticDrinker,
     AutomaticFeeder,
+    history,
 )
 from src.web.auth import AuthState
 
@@ -174,6 +175,9 @@ def apply_auto(payload: dict) -> dict:
             result[key] = "ok"
         else:
             result[key] = "skipped"
+    ok_keys = [k for k, v in result.items() if v == "ok"]
+    if ok_keys:
+        history.log(f"automation settings applied: {', '.join(sorted(ok_keys))}")
     return result
 
 
@@ -224,6 +228,17 @@ main { display:flex; flex-wrap:wrap; gap:1rem; padding:1rem; }
 .card button { width:100%; }
 .err { color:var(--err); margin-top:.8rem; min-height:1.1rem; font-size:.9rem; }
 a { color:var(--acc); }
+.thumbs { display:flex; flex-wrap:wrap; gap:.8rem; }
+.thumb { width:170px; }
+.thumb a { display:block; }
+.thumb img { width:100%; border-radius:8px; border:1px solid #2f3846; display:block; }
+.thumb .cap { font-size:.78rem; color:var(--mut); margin-top:.3rem; line-height:1.35; word-break:break-all; }
+.thumb .cap b { color:var(--fg); font-weight:600; }
+.logbox { background:#0d1015; border:1px solid #2f3846; border-radius:10px; padding:.8rem;
+          font-size:.8rem; line-height:1.5; max-height:520px; overflow:auto;
+          white-space:pre-wrap; word-break:break-word; }
+.hist-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:.8rem; }
+.hist-head h2 { margin:0; }
 """
 
 LOGIN_PAGE = """<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
@@ -383,7 +398,7 @@ document.addEventListener("DOMContentLoaded", () => {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>birbs — контроль</title><style>__CSS__</style></head><body>
 <header><h1>birbs — контроль</h1>
-<div class="hdr-right"><a href="/">сменить аккаунт</a><button id="logout" class="btn">выйти</button></div>
+<div class="hdr-right"><a href="/">сменить аккаунт</a><a href="/history">история</a><button id="logout" class="btn">выйти</button></div>
 </header>
 <main>
   <section class="panel">
@@ -407,6 +422,54 @@ document.addEventListener("DOMContentLoaded", () => {
 </body></html>"""
     body = body.replace("__CSS__", CSS).replace("__JS__", js.replace("__DEVICES__", devices_js))
     return body
+
+
+def _history_page() -> str:
+    import html as _html
+    images = history.list_images(limit=200)
+    log_lines = history.tail_log(500)
+    if images:
+        thumbs = "".join(
+            f'<div class="thumb">'
+            f'<a href="/history/image/{_html.escape(img["name"])}" target="_blank">'
+            f'<img src="/history/image/{_html.escape(img["name"])}" loading="lazy" '
+            f'alt="{_html.escape(img["label"] or "")}"></a>'
+            f'<div class="cap"><b>{_html.escape(img["ts"])}</b><br>'
+            f'{_html.escape(img["label"] or "")}</div>'
+            f'</div>'
+            for img in images
+        )
+    else:
+        thumbs = '<div class="note" style="padding:1rem">пока пусто — снимки появятся после событий автоматики</div>'
+    log_html = _html.escape("\n".join(log_lines)) or "— пусто —"
+    return f"""<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>birbs — история</title><style>{CSS}</style></head><body>
+<header><h1>birbs — история</h1>
+<div class="hdr-right">
+  <a href="/">← управление</a>
+  <button onclick="location.reload()" class="btn">обновить</button>
+  <button id="logout" class="btn">выйти</button>
+</div>
+</header>
+<main>
+  <section class="panel">
+    <h2>Изображения <span style="font-weight:400;color:var(--mut)">(свежие сверху, ретеншн {history.max_images})</span></h2>
+    <div class="thumbs">{thumbs}</div>
+  </section>
+  <section class="panel">
+    <h2>Лог событий <span style="font-weight:400;color:var(--mut)">(последние {len(log_lines)} из {history.max_log_lines})</span></h2>
+    <pre class="logbox">{log_html}</pre>
+  </section>
+</main>
+<script>
+document.getElementById("logout").onclick = async () => {{
+  await fetch("/logout", {{ method: "POST" }});
+  location.href = "/";
+}};
+</script>
+</body></html>"""
 
 
 # ---------------------------------------------------------------------------
@@ -512,7 +575,19 @@ class Handler(BaseHTTPRequestHandler):
             self._reject_auth()
             return
 
-        if path == "/api/auto":
+        if path == "/history":
+            self._send(200, _history_page(), ctype="text/html; charset=utf-8")
+        elif path == "/api/history":
+            self._send(200, {
+                "dir": str(history.base_dir),
+                "max_images": history.max_images,
+                "max_log_lines": history.max_log_lines,
+                "images": history.list_images(limit=200),
+                "log": history.tail_log(500),
+            })
+        elif path.startswith("/history/image/"):
+            self._history_image(path[len("/history/image/"):])
+        elif path == "/api/auto":
             self._send(200, auto_payload())
         elif path == "/api/devices":
             self._send(200, {"devices": {k: v for k, v in DEVICES.items()}})
@@ -583,6 +658,24 @@ class Handler(BaseHTTPRequestHandler):
             auth.delete_session(tok)
         self._send(200, {"ok": True}, extra={"Set-Cookie": "session=; Path=/; Max-Age=0"})
 
+    def _history_image(self, name):
+        import posixpath
+        # защита от ../: имя должно быть простым файлом в папке images
+        name = posixpath.basename(str(name))
+        if not name or name in (".", ".."):
+            self._send(404, {"error": "not found"})
+            return
+        p = history.images_dir / name
+        if not p.is_file():
+            self._send(404, {"error": "image not found"})
+            return
+        try:
+            data = p.read_bytes()
+        except OSError as e:
+            self._send(500, {"error": f"read failed: {e}"})
+            return
+        self._send(200, data, ctype="image/jpeg")
+
     def _levels(self):
         wl = birbs.water_level
         data = {
@@ -640,6 +733,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if not try_acquire(birb):
+            history.log(f"manual: {key} {action} — устройство занято (409)")
             self._send(409, {"ok": False, "error": "устройство занято (идёт другое действие)"})
             return
 
@@ -666,8 +760,10 @@ class Handler(BaseHTTPRequestHandler):
                     "level": DRINKERS[birb].water_sensor.level,
                     "raw": birbs.water_level.level(RAW_IDX[birb])[0],
                 }
+            history.log(f"manual: {key} {action} — {msg}")
             self._send(200, payload)
         except Exception as e:
+            history.log(f"manual: {key} {action} — ОШИБКА: {type(e).__name__}: {e}")
             self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
         finally:
             release(birb)
