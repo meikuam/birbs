@@ -27,3 +27,17 @@ yandex = {
     "address": os.environ.get("YANDEX_MAIL_ADDRESS", "admin@yandex.ru"),
     "password": os.environ.get("YANDEX_MAIL_APP_PASSWORD", ""),
 }
+
+# Веб-морда (src/birbs_app.py): логин/пароль и автобан.
+# ВАЖНО для внешней сети: задай BIRBS_WEB_USER / BIRBS_WEB_PASS в .env.
+web = {
+    "username": os.environ.get("BIRBS_WEB_USER") or os.environ.get("API_ADMIN_USER") or "admin",
+    "password": os.environ.get("BIRBS_WEB_PASS") or os.environ.get("API_ADMIN_PASSWORD") or "admin",
+    "using_default_password": not (os.environ.get("BIRBS_WEB_PASS") or os.environ.get("API_ADMIN_PASSWORD")),
+    # автобан: сколько неудач (логинов / странных запросов) за window => бан ip на ban_duration
+    "autoban_max_attempts": int(os.environ.get("BIRBS_WEB_MAX_ATTEMPTS", "5")),
+    "autoban_window": int(os.environ.get("BIRBS_WEB_WINDOW", "300")),
+    "autoban_duration": int(os.environ.get("BIRBS_WEB_BAN_DURATION", "600")),
+    "session_ttl": int(os.environ.get("BIRBS_WEB_SESSION_TTL", "86400")),
+    "port": int(os.environ.get("BIRBS_WEB_PORT", "9002")),
+}

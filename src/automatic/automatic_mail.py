@@ -7,6 +7,7 @@ import logging
 
 from src.time.time import local_now, time2datetime
 from src.automatic.common import AutomaticUpdater, TriggerState, TimeTrigger
+from src.automatic.busy import try_acquire, release
 from src.camera.container import CameraStreamsContianer
 from src.automatic.camera_mail_logging import CameraMailLogging
 from src.hardware.birbs import Birbs
@@ -40,76 +41,88 @@ async def fill_drinker(birb_id: str, logging_status: bool):
         if birbs.pop_drinker.is_full():
             return False
 
-    if logging_status:
-        await camera_mail_logging.log_stream_frame(
-            birb_id=birb_id,
-            device_type="drinker",
-            alt_text=f"{birb_id} before fill drinker"
-        )
+    if not try_acquire(birb_id):
+        return False
 
-    logger.info(f"{local_now().time()} {birb_id} drinker fill")
     try:
-        if birb_id == "pek":
-            birbs.pek_drinker.fill()
-            await asyncio.sleep(5)
-            birbs.pek_drinker.fill()
-        elif birb_id == "pop":
-            birbs.pop_drinker.fill()
-    except (TimeoutError, Exception) as e:
-        message = f"{local_now().time()} {birb_id} drinker got error {e}"
-        logger.error(message)
         if logging_status:
-            await camera_mail_logging.log_message(message)
+            await camera_mail_logging.log_stream_frame(
+                birb_id=birb_id,
+                device_type="drinker",
+                alt_text=f"{birb_id} before fill drinker"
+            )
 
-    await asyncio.sleep(5)
+        logger.info(f"{local_now().time()} {birb_id} drinker fill")
+        try:
+            if birb_id == "pek":
+                birbs.pek_drinker.fill()
+                await asyncio.sleep(5)
+                birbs.pek_drinker.fill()
+            elif birb_id == "pop":
+                birbs.pop_drinker.fill()
+        except (TimeoutError, Exception) as e:
+            message = f"{local_now().time()} {birb_id} drinker got error {e}"
+            logger.error(message)
+            if logging_status:
+                await camera_mail_logging.log_message(message)
 
-    if logging_status:
-        await camera_mail_logging.log_stream_frame(
-            birb_id=birb_id,
-            device_type="drinker",
-            alt_text=f"{birb_id} after fill drinker"
-        )
-    return True
+        await asyncio.sleep(5)
+
+        if logging_status:
+            await camera_mail_logging.log_stream_frame(
+                birb_id=birb_id,
+                device_type="drinker",
+                alt_text=f"{birb_id} after fill drinker"
+            )
+        return True
+    finally:
+        release(birb_id)
 
 
 async def empty_drinker(birb_id: str, logging_status: bool):
-    if logging_status:
-        await camera_mail_logging.log_stream_frame(
-            birb_id=birb_id,
-            device_type="drinker",
-            alt_text=f"{birb_id} before empty drinker"
-        )
+    if not try_acquire(birb_id):
+        return
 
-    logger.info(f"{local_now().time()} {birb_id} empty drinker 1")
-    if birb_id == "pek":
-        birbs.pek_drinker.out_valve.open()
-    elif birb_id == "pop":
-        birbs.pop_drinker.out_valve.open()
+    try:
+        if logging_status:
+            await camera_mail_logging.log_stream_frame(
+                birb_id=birb_id,
+                device_type="drinker",
+                alt_text=f"{birb_id} before empty drinker"
+            )
 
-    await asyncio.sleep(30)
+        logger.info(f"{local_now().time()} {birb_id} empty drinker 1")
+        if birb_id == "pek":
+            birbs.pek_drinker.out_valve.open()
+        elif birb_id == "pop":
+            birbs.pop_drinker.out_valve.open()
 
-    logger.info(f"{local_now().time()} {birb_id} clean drinker 2")
-    if birb_id == "pek":
-        birbs.pek_drinker.fill()
-    elif birb_id == "pop":
-        birbs.pop_drinker.fill()
+        await asyncio.sleep(30)
 
-    await asyncio.sleep(5)
+        logger.info(f"{local_now().time()} {birb_id} clean drinker 2")
+        if birb_id == "pek":
+            birbs.pek_drinker.fill()
+        elif birb_id == "pop":
+            birbs.pop_drinker.fill()
 
-    logger.info(f"{local_now().time()} {birb_id} empty drinker 3")
-    if birb_id == "pek":
-        birbs.pek_drinker.out_valve.open()
-    elif birb_id == "pop":
-        birbs.pop_drinker.out_valve.open()
+        await asyncio.sleep(5)
 
-    await asyncio.sleep(30)
+        logger.info(f"{local_now().time()} {birb_id} empty drinker 3")
+        if birb_id == "pek":
+            birbs.pek_drinker.out_valve.open()
+        elif birb_id == "pop":
+            birbs.pop_drinker.out_valve.open()
 
-    if logging_status:
-        await camera_mail_logging.log_stream_frame(
-            birb_id=birb_id,
-            device_type="drinker",
-            alt_text=f"{birb_id} after empty drinker"
-        )
+        await asyncio.sleep(30)
+
+        if logging_status:
+            await camera_mail_logging.log_stream_frame(
+                birb_id=birb_id,
+                device_type="drinker",
+                alt_text=f"{birb_id} after empty drinker"
+            )
+    finally:
+        release(birb_id)
 
 
 class AutomaticDrinker(BaseModel):
@@ -219,65 +232,77 @@ class AutomaticDrinkerUpdater(AutomaticUpdater):
 
 
 async def empty_feeder(birb_id: str, logging_status: bool):
-    if logging_status:
-        await camera_mail_logging.log_stream_frame(
-            birb_id=birb_id,
-            device_type="feeder",
-            alt_text=f"{birb_id} empty_feeder (before empty)"
-        )
+    if not try_acquire(birb_id):
+        return
 
-    logger.info(f"{local_now().time()} {birb_id} feeder box empty")
     try:
-        if birb_id == "pek":
-            birbs.pek_feeder.empty()
-        elif birb_id == "pop":
-            birbs.pop_feeder.empty()
-    except Exception as e:
-        message = f"{local_now().time()} {birb_id} feeder got error {e}"
-        logger.error(message)
         if logging_status:
-            await camera_mail_logging.log_message(message)
+            await camera_mail_logging.log_stream_frame(
+                birb_id=birb_id,
+                device_type="feeder",
+                alt_text=f"{birb_id} empty_feeder (before empty)"
+            )
 
-
-    await asyncio.sleep(5)
-
-    if logging_status:
-        await camera_mail_logging.log_stream_frame(
-            birb_id=birb_id,
-            device_type="feeder",
-            alt_text=f"{birb_id} empty_feeder (after box open)"
-        )
-
-
-async def fill_feeder(birb_id: str, feed_amount: int, logging_status: bool):
-    if logging_status:
-        await camera_mail_logging.log_stream_frame(
-            birb_id=birb_id,
-            device_type="feeder",
-            alt_text=f"{birb_id} fill_feeder (before feed)"
-        )
-
-    for i in range(feed_amount):
-        logger.info(f"{local_now().time()} {birb_id} feeder gate feed")
-
+        logger.info(f"{local_now().time()} {birb_id} feeder box empty")
         try:
             if birb_id == "pek":
-                birbs.pek_feeder.feed()
+                birbs.pek_feeder.empty()
             elif birb_id == "pop":
-                birbs.pop_feeder.feed()
+                birbs.pop_feeder.empty()
         except Exception as e:
             message = f"{local_now().time()} {birb_id} feeder got error {e}"
             logger.error(message)
             if logging_status:
                 await camera_mail_logging.log_message(message)
 
+
         await asyncio.sleep(5)
+
         if logging_status:
             await camera_mail_logging.log_stream_frame(
                 birb_id=birb_id,
                 device_type="feeder",
-                alt_text=f"{birb_id} fill_feeder (after feed {i})"
+                alt_text=f"{birb_id} empty_feeder (after box open)"
             )
+    finally:
+        release(birb_id)
+
+
+async def fill_feeder(birb_id: str, feed_amount: int, logging_status: bool):
+    if not try_acquire(birb_id):
+        return
+
+    try:
+        if logging_status:
+            await camera_mail_logging.log_stream_frame(
+                birb_id=birb_id,
+                device_type="feeder",
+                alt_text=f"{birb_id} fill_feeder (before feed)"
+            )
+
+        for i in range(feed_amount):
+            logger.info(f"{local_now().time()} {birb_id} feeder gate feed")
+
+            try:
+                if birb_id == "pek":
+                    birbs.pek_feeder.feed()
+                elif birb_id == "pop":
+                    birbs.pop_feeder.feed()
+            except Exception as e:
+                message = f"{local_now().time()} {birb_id} feeder got error {e}"
+                logger.error(message)
+                if logging_status:
+                    await camera_mail_logging.log_message(message)
+
+            await asyncio.sleep(5)
+            if logging_status:
+                await camera_mail_logging.log_stream_frame(
+                    birb_id=birb_id,
+                    device_type="feeder",
+                    alt_text=f"{birb_id} fill_feeder (after feed {i})"
+                )
+    finally:
+        release(birb_id)
 
 
 class AutomaticFeeder(BaseModel):

@@ -1,0 +1,707 @@
+"""Веб-морда для automatic_mail: настройка автоматики + ручное управление + видео.
+
+Один процесс = автоматика + веб (чтобы "применить" реально меняло живые
+AutomaticDrinkerUpdater / AutomaticFeederUpdater). Запускать ВМЕСТО
+  python -m src.automatic.automatic_mail
+командой:
+  python src/birbs_app.py            (порт из .env BIRBS_WEB_PORT, дефолт 9002)
+
+Страницы:
+  * логин (логин/пароль из .env), автобан IP при провалах/странных запросах;
+  * Ручное управление: выбор из 4 устройств, видео с его камеры,
+    кнопки (кормушка: покормить/очистить, поилка: налить/слить),
+    уровень воды + ошибки;
+  * Автоматика: редактирование параметров 4 апдейтеров + применить.
+"""
+import sys
+sys.path.append('.')
+
+import asyncio
+import datetime
+import json
+import logging
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from src.utils import settings
+from src.hardware.birbs import Birbs
+from src.camera.container import CameraStreamsContianer
+from src.automatic.busy import try_acquire, release, is_busy
+from src.automatic.automatic_mail import (
+    AutomaticRunner,
+    AutomaticDrinker,
+    AutomaticFeeder,
+)
+from src.web.auth import AuthState
+
+logger = logging.getLogger(name=__name__)
+
+# ---------------------------------------------------------------------------
+# Железо и автоматика (в процессе уже есть)
+# ---------------------------------------------------------------------------
+birbs = Birbs()
+container = CameraStreamsContianer()
+runner = AutomaticRunner()
+
+auth = AuthState(
+    max_attempts=settings.web["autoban_max_attempts"],
+    window=settings.web["autoban_window"],
+    ban_duration=settings.web["autoban_duration"],
+    session_ttl=settings.web["session_ttl"],
+)
+
+DRINKERS = {"pek": birbs.pek_drinker, "pop": birbs.pop_drinker}
+FEEDERS = {"pek": birbs.pek_feeder, "pop": birbs.pop_feeder}
+RAW_IDX = {"pop": 2, "pek": 3}  # raw-регистры: 0x08 pop, 0x09 pek
+
+# 4 устройства и их камеры (device_mapping из automatic_mail)
+DEVICES = {
+    "pek_feeder":  {"birb": "pek", "type": "feeder", "camera": 4, "label": "pek — кормушка"},
+    "pek_drinker": {"birb": "pek", "type": "drinker", "camera": 6, "label": "pek — поилка"},
+    "pop_feeder":  {"birb": "pop", "type": "feeder", "camera": 2, "label": "pop — кормушка"},
+    "pop_drinker": {"birb": "pop", "type": "drinker", "camera": 8, "label": "pop — поилка"},
+}
+ACTIONS_BY_TYPE = {
+    "feeder":  ["feed", "empty_box"],
+    "drinker": ["fill", "empty"],
+}
+
+MAX_BODY = 1024 * 1024  # 1 МБ — защита от мусорных/огромных тел
+
+
+# ---------------------------------------------------------------------------
+# Автоматика: крутим runner.run() в отдельном потоке со своим event loop
+# ---------------------------------------------------------------------------
+def start_automation() -> None:
+    def _run():
+        try:
+            asyncio.run(runner.run())
+        except Exception as e:
+            logger.error(f"automation loop error: {e}")
+
+    threading.Thread(target=_run, name="automation", daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# Состояние автоматики -> JSON
+# ---------------------------------------------------------------------------
+def _fmt_time(t):
+    return t.strftime("%H:%M") if isinstance(t, datetime.time) else None
+
+
+def auto_payload() -> dict:
+    out = {}
+    for u in runner.drinkers:
+        s = u.state
+        out[f"{u.birb_id}_drinker"] = {
+            "autofill_status": s.autofill_status,
+            "logging_status": s.logging_status,
+            "day_start_time": _fmt_time(s.day_start_time),
+            "day_end_time": _fmt_time(s.day_end_time),
+            "cooldown_period": int(s.cooldown_period.total_seconds()) if s.cooldown_period else None,
+            "daily_drink_amount": s.daily_drink_amount,
+        }
+    for u in runner.feeders:
+        s = u.state
+        out[f"{u.birb_id}_feeder"] = {
+            "autofeed_status": s.autofeed_status,
+            "logging_status": s.logging_status,
+            "day_start_time": _fmt_time(s.day_start_time),
+            "day_end_time": _fmt_time(s.day_end_time),
+            "daily_feed_amount": s.daily_feed_amount,
+            "feed_amount": s.feed_amount,
+        }
+    return out
+
+
+def _find(kind, birb):
+    pool = runner.drinkers if kind == "drinker" else runner.feeders
+    for u in pool:
+        if u.birb_id == birb:
+            return u
+    return None
+
+
+def _parse_hhmm(v):
+    if v in (None, ""):
+        return None
+    try:
+        h, m = str(v).split(":")
+        return datetime.time(int(h), int(m))
+    except Exception:
+        return None
+
+
+def apply_auto(payload: dict) -> dict:
+    """Применить параметры к живым апдейтерам. Возвращает {key: 'ok'|'error'}."""
+    result = {}
+    for key, val in (payload or {}).items():
+        if not isinstance(val, dict):
+            result[key] = "skipped"
+            continue
+        if key.endswith("_drinker"):
+            u = _find("drinker", key[: -len("_drinker")])
+            if u is None:
+                result[key] = "no-updater"
+                continue
+            new_state = AutomaticDrinker(
+                autofill_status=val.get("autofill_status"),
+                logging_status=val.get("logging_status"),
+                day_start_time=_parse_hhmm(val.get("day_start_time")),
+                day_end_time=_parse_hhmm(val.get("day_end_time")),
+                cooldown_period=(
+                    datetime.timedelta(seconds=int(val["cooldown_period"]))
+                    if val.get("cooldown_period") is not None else None
+                ),
+                daily_drink_amount=val.get("daily_drink_amount"),
+            )
+            asyncio.run(u.update_state(new_state))
+            result[key] = "ok"
+        elif key.endswith("_feeder"):
+            u = _find("feeder", key[: -len("_feeder")])
+            if u is None:
+                result[key] = "no-updater"
+                continue
+            new_state = AutomaticFeeder(
+                autofeed_status=val.get("autofeed_status"),
+                logging_status=val.get("logging_status"),
+                day_start_time=_parse_hhmm(val.get("day_start_time")),
+                day_end_time=_parse_hhmm(val.get("day_end_time")),
+                daily_feed_amount=val.get("daily_feed_amount"),
+                feed_amount=val.get("feed_amount"),
+            )
+            asyncio.run(u.update_state(new_state))
+            result[key] = "ok"
+        else:
+            result[key] = "skipped"
+    return result
+
+
+# ---------------------------------------------------------------------------
+# HTML (инлайн, без внешних зависимостей)
+# ---------------------------------------------------------------------------
+CSS = """
+:root { --bg:#12151b; --card:#1b2029; --fg:#e6e8ee; --mut:#8b93a7;
+        --acc:#3b82f6; --ok:#22c55e; --err:#ef4444; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--fg);
+       font-family: system-ui, -apple-system, "Segoe UI", monospace; }
+header { display:flex; align-items:center; justify-content:space-between;
+         padding: .7rem 1rem; background:var(--card); position:sticky; top:0; }
+header h1 { font-size:1.1rem; margin:0; }
+.hdr-right { display:flex; align-items:center; gap:.6rem; }
+main { display:flex; flex-wrap:wrap; gap:1rem; padding:1rem; }
+.panel { background:var(--card); border-radius:12px; padding:1rem; flex:1 1 340px; }
+.panel h2 { margin:.2rem 0 .8rem; font-size:1rem; display:flex; justify-content:space-between; align-items:center; }
+.devices { display:flex; flex-wrap:wrap; gap:.5rem; margin-bottom:.8rem; }
+.dev { background:#232a36; color:var(--fg); border:1px solid #2f3846; border-radius:8px;
+       padding:.5rem .8rem; cursor:pointer; }
+.dev.sel { background:var(--acc); border-color:var(--acc); color:#fff; }
+.video-wrap { position:relative; background:#000; border-radius:10px; overflow:hidden; }
+#video { width:100%; display:block; min-height:120px; }
+.note { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+        color:var(--mut); font-size:.9rem; }
+.hidden { display:none !important; }
+.actions { display:flex; flex-wrap:wrap; gap:.6rem; margin-top:.8rem; }
+.btn { background:var(--acc); color:#fff; border:none; border-radius:8px;
+       padding:.6rem 1rem; cursor:pointer; font-size:.95rem; }
+.btn.big { flex:1 1 140px; padding:.9rem; font-size:1.05rem; }
+.btn:disabled { opacity:.6; }
+.water { margin-top:.8rem; font-size:1rem; }
+.busy { color:#f59e0b; }
+.result { margin-top:.7rem; min-height:1.2rem; font-size:.9rem; }
+.result.ok { color:var(--ok); } .result.bad { color:var(--err); }
+.auto-card { border:1px solid #2f3846; border-radius:10px; padding:.7rem; margin-bottom:.8rem; }
+.auto-card h3 { margin:.1rem 0 .5rem; font-size:.92rem; }
+.auto-card label { display:flex; justify-content:space-between; align-items:center;
+                   gap:.6rem; padding:.25rem 0; }
+.auto-card input { background:#11151c; color:var(--fg); border:1px solid #2f3846;
+                   border-radius:6px; padding:.35rem .5rem; width:130px; }
+.card { max-width:340px; margin:14vh auto; background:var(--card); border-radius:12px; padding:1.4rem; }
+.card h1 { margin:0 0 1rem; font-size:1.3rem; }
+.card input { display:block; width:100%; margin-bottom:.8rem; padding:.7rem;
+              border-radius:8px; border:1px solid #2f3846; background:#11151c; color:var(--fg); }
+.card button { width:100%; }
+.err { color:var(--err); margin-top:.8rem; min-height:1.1rem; font-size:.9rem; }
+a { color:var(--acc); }
+"""
+
+LOGIN_PAGE = """<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>birbs — вход</title><style>__CSS__</style></head><body>
+<div class="card"><h1>birbs</h1>
+<form id="f">
+<input name="username" placeholder="логин" autocomplete="username" required>
+<input name="password" type="password" placeholder="пароль" autocomplete="current-password" required>
+<button class="btn" type="submit">войти</button>
+</form><div id="err" class="err"></div></div>
+<script>
+document.getElementById("f").onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const r = await fetch("/login", { method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({ username: fd.get("username"), password: fd.get("password") }) });
+  if (r.status === 200) { location.href = "/"; return; }
+  let m = "неверный логин/пароль";
+  try { m = (await r.json()).error || m; } catch (_) {}
+  document.getElementById("err").textContent = m;
+};
+</script></body></html>"""
+
+
+def _app_page() -> str:
+    # JS-словарь устройств — тот же, что DEVICES (без железа)
+    devices_js = json.dumps(
+        {k: {"label": v["label"], "type": v["type"]} for k, v in DEVICES.items()},
+        ensure_ascii=False,
+    )
+    js = """
+const DEVICES = __DEVICES__;
+const ACTIONS = {
+  feeder:  [["feed","покормить"],["empty_box","очистить кормушку"]],
+  drinker: [["fill","налить воду"],["empty","слить воду"]],
+};
+let cur = null, lvlTimer = null;
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  let data = {}; try { data = await r.json(); } catch (_) {}
+  return { status: r.status, data };
+}
+
+function pick(key) {
+  cur = key;
+  const d = DEVICES[key];
+  document.querySelectorAll(".dev").forEach(b => b.classList.toggle("sel", b.dataset.key === key));
+  const img = document.getElementById("video");
+  document.getElementById("video-note").classList.add("hidden");
+  img.style.display = "block";
+  img.src = "/api/video/" + key;   // MJPEG
+  const act = document.getElementById("actions");
+  act.innerHTML = "";
+  for (const [a, label] of ACTIONS[d.type]) {
+    const b = document.createElement("button");
+    b.className = "btn big"; b.textContent = label;
+    b.onclick = () => doAction(key, a);
+    act.appendChild(b);
+  }
+  const w = document.getElementById("water");
+  if (d.type === "drinker") {
+    w.classList.remove("hidden");
+    w.dataset.birb = (key === "pek_drinker" ? "pek" : "pop");
+    startLevels();
+  } else { w.classList.add("hidden"); if (lvlTimer) { clearInterval(lvlTimer); lvlTimer = null; } }
+}
+
+async function doAction(key, action) {
+  const res = document.getElementById("action-result");
+  res.className = "result"; res.textContent = "выполняется…";
+  const r = await api("/api/manual/" + key + "/" + action, { method: "POST" });
+  if (r.status === 200) {
+    res.className = "result " + (r.data.error ? "bad" : "ok");
+    res.textContent = r.data.error ? "ошибка: " + r.data.error : ("ок: " + (r.data.msg || "выполнено"));
+  } else {
+    res.className = "result bad";
+    res.textContent = "ошибка: " + (r.data.error || ("HTTP " + r.status));
+  }
+}
+
+function startLevels() {
+  if (lvlTimer) clearInterval(lvlTimer);
+  lvlTimer = setInterval(tickLevels, 1000);
+  tickLevels();
+}
+async function tickLevels() {
+  const w = document.getElementById("water");
+  if (w.classList.contains("hidden") || !w.dataset.birb) return;
+  const r = await api("/api/levels");
+  const d = r.data && r.data[w.dataset.birb];
+  if (d) w.innerHTML = "уровень: <b>" + d.level + "</b> мм &nbsp; (raw " + d.raw + ")" +
+                       (d.busy ? " &nbsp;<span class='busy'>занято…</span>" : "");
+}
+
+async function loadAuto() {
+  const r = await api("/api/auto");
+  const wrap = document.getElementById("auto-forms");
+  wrap.innerHTML = "";
+  for (const [key, s] of Object.entries(r.data)) {
+    const isDr = key.endsWith("_drinker");
+    const birb = key.replace(/_(drinker|feeder)$/, "");
+    const onKey = isDr ? "autofill_status" : "autofeed_status";
+    const rows = [
+      `<label>авто-включено <input type="checkbox" data-k="${key}" data-f="${onKey}" ${s[onKey] ? "checked" : ""}></label>`,
+      `<label>логирование <input type="checkbox" data-k="${key}" data-f="logging_status" ${s.logging_status ? "checked" : ""}></label>`,
+      `<label>начало <input type="time" data-k="${key}" data-f="day_start_time" value="${s.day_start_time || ""}"></label>`,
+      `<label>конец <input type="time" data-k="${key}" data-f="day_end_time" value="${s.day_end_time || ""}"></label>`,
+    ];
+    if (isDr) {
+      rows.push(`<label>количество <input type="number" min="1" data-k="${key}" data-f="daily_drink_amount" value="${s.daily_drink_amount != null ? s.daily_drink_amount : ""}"></label>`);
+      rows.push(`<label>кулдаун (сек) <input type="number" min="0" data-k="${key}" data-f="cooldown_period" value="${s.cooldown_period != null ? s.cooldown_period : ""}"></label>`);
+    } else {
+      rows.push(`<label>раз в день <input type="number" min="1" data-k="${key}" data-f="daily_feed_amount" value="${s.daily_feed_amount != null ? s.daily_feed_amount : ""}"></label>`);
+      rows.push(`<label>кормов за раз <input type="number" min="1" data-k="${key}" data-f="feed_amount" value="${s.feed_amount != null ? s.feed_amount : ""}"></label>`);
+    }
+    const div = document.createElement("div");
+    div.className = "auto-card";
+    div.innerHTML = `<h3>${birb} — ${isDr ? "поилка" : "кормушка"}</h3>` + rows.map(x => `<div>${x}</div>`).join("");
+    wrap.appendChild(div);
+  }
+}
+
+async function saveAuto() {
+  const out = {};
+  document.querySelectorAll("[data-k]").forEach(inp => {
+    const k = inp.dataset.k, f = inp.dataset.f;
+    out[k] = out[k] || {};
+    if (inp.type === "checkbox") out[k][f] = inp.checked;
+    else if (inp.type === "number") out[k][f] = inp.value === "" ? null : Number(inp.value);
+    else out[k][f] = inp.value;
+  });
+  const res = document.getElementById("auto-result");
+  const r = await api("/api/auto", { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(out) });
+  if (r.status === 200) { res.className = "result ok"; res.textContent = "применено"; }
+  else { res.className = "result bad"; res.textContent = "ошибка: " + (r.data.error || ("HTTP " + r.status)); }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  document.getElementById("logout").onclick = async () => { await api("/logout", { method: "POST" }); location.href = "/"; };
+  document.getElementById("save-auto").onclick = saveAuto;
+  const devWrap = document.getElementById("devices");
+  for (const [key, d] of Object.entries(DEVICES)) {
+    const b = document.createElement("button");
+    b.className = "dev"; b.dataset.key = key; b.textContent = d.label;
+    b.onclick = () => pick(key);
+    devWrap.appendChild(b);
+  }
+  loadAuto();
+  pick("pek_drinker");
+});
+"""
+    body = """<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>birbs — контроль</title><style>__CSS__</style></head><body>
+<header><h1>birbs — контроль</h1>
+<div class="hdr-right"><a href="/">сменить аккаунт</a><button id="logout" class="btn">выйти</button></div>
+</header>
+<main>
+  <section class="panel">
+    <h2>Ручное управление</h2>
+    <div class="devices" id="devices"></div>
+    <div class="video-wrap">
+      <img id="video" alt="видео" style="display:none">
+      <div id="video-note" class="note">выбери устройство — пойдёт стрим</div>
+    </div>
+    <div id="actions" class="actions"></div>
+    <div id="water" class="water hidden"></div>
+    <div id="action-result" class="result"></div>
+  </section>
+  <section class="panel">
+    <h2>Автоматика <button id="save-auto" class="btn">применить</button></h2>
+    <div id="auto-forms"></div>
+    <div id="auto-result" class="result"></div>
+  </section>
+</main>
+<script>__JS__</script>
+</body></html>"""
+    body = body.replace("__CSS__", CSS).replace("__JS__", js.replace("__DEVICES__", devices_js))
+    return body
+
+
+# ---------------------------------------------------------------------------
+# HTTP-обработчик
+# ---------------------------------------------------------------------------
+def _make_server_class(handler):
+    try:
+        from socketserver import ThreadingMixIn
+
+        class _Srv(ThreadingMixIn, HTTPServer):
+            daemon_threads = True
+        return _Srv
+    except Exception:
+        return HTTPServer
+
+
+class Handler(BaseHTTPRequestHandler):
+
+    server_version = "birbs/1.0"
+
+    # --- утилиты ---
+    def _ip(self) -> str:
+        return self.client_address[0]
+
+    def _note_bad(self) -> None:
+        try:
+            auth.record_failure(self._ip())
+        except Exception:
+            pass
+
+    def _send(self, code: int, body, ctype: str = "application/json; charset=utf-8", extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        elif not isinstance(body, (bytes, bytearray)):
+            body = json.dumps(body).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if extra:
+            for k, v in extra.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self) -> dict:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            n = 0
+        if n <= 0:
+            return {}
+        raw = self.rfile.read(min(n, MAX_BODY))
+        try:
+            d = json.loads(raw.decode("utf-8"))
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return None
+
+    def _session(self):
+        cookie = self.headers.get("Cookie", "")
+        for part in cookie.split(";"):
+            kv = part.strip()
+            if kv.startswith("session="):
+                return kv[len("session="):]
+        return None
+
+    def _authed(self) -> bool:
+        return auth.valid_session(self._session())
+
+    def _reject_auth(self):
+        # несанкционированный доступ (сканер/прозонд) -> в счётчик неудач
+        self._note_bad()
+        self._send(401, {"error": "unauthorized"},
+                   extra={"Set-Cookie": "session=; Path=/; Max-Age=0"})
+
+    def _banned(self) -> bool:
+        if auth.is_banned(self._ip()):
+            self._send(403, {"error": "too many failed attempts, IP temporarily banned"})
+            return True
+        return False
+
+    # --- маршруты ---
+    def do_GET(self):
+        if self._banned():
+            return
+        path = self.path.split("?")[0]
+
+        if path in ("/favicon.ico", "/manifest.json"):
+            self.send_response(204)
+            self.end_headers()
+            return
+
+        if path == "/":
+            if self._authed():
+                self._send(200, _app_page(), ctype="text/html; charset=utf-8")
+            else:
+                self._send(200, LOGIN_PAGE.replace("__CSS__", CSS), ctype="text/html; charset=utf-8")
+            return
+
+        # далее — только авторизованные
+        if not self._authed():
+            self._reject_auth()
+            return
+
+        if path == "/api/auto":
+            self._send(200, auto_payload())
+        elif path == "/api/devices":
+            self._send(200, {"devices": {k: v for k, v in DEVICES.items()}})
+        elif path == "/api/levels":
+            self._levels()
+        elif path.startswith("/api/video/"):
+            self._video(path[len("/api/video/"):])
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self._banned():
+            return
+        path = self.path.split("?")[0]
+
+        if path == "/login":
+            self._login()
+            return
+
+        if not self._authed():
+            if path == "/logout":
+                self._logout()
+            else:
+                self._reject_auth()
+            return
+
+        if path == "/logout":
+            self._logout()
+        elif path == "/api/auto":
+            body = self._json()
+            if body is None:
+                self._send(400, {"error": "bad json"})
+                return
+            try:
+                result = apply_auto(body)
+            except Exception as e:
+                self._send(500, {"error": f"apply failed: {e}"})
+                return
+            self._send(200, {"ok": True, "result": result, "state": auto_payload()})
+        elif path.startswith("/api/manual/"):
+            self._manual(path[len("/api/manual/"):])
+        else:
+            self._send(405, {"error": "method not allowed"})
+
+    # --- действия ---
+    def _login(self):
+        body = self._json()
+        if body is None:
+            self._note_bad()
+            self._send(400, {"error": "bad json"})
+            return
+        username = str(body.get("username", ""))
+        password = str(body.get("password", ""))
+        if username == settings.web["username"] and password == settings.web["password"]:
+            auth.clear_failures(self._ip())
+            token = auth.create_session()
+            self._send(200, {"ok": True},
+                       extra={"Set-Cookie": f"session={token}; Path=/; HttpOnly; SameSite=Lax"})
+        else:
+            banned = auth.record_failure(self._ip())
+            code = 403 if banned else 401
+            msg = "too many failed attempts, IP temporarily banned" if banned else "неверный логин/пароль"
+            self._send(code, {"error": msg})
+
+    def _logout(self):
+        tok = self._session()
+        if tok:
+            auth.delete_session(tok)
+        self._send(200, {"ok": True}, extra={"Set-Cookie": "session=; Path=/; Max-Age=0"})
+
+    def _levels(self):
+        wl = birbs.water_level
+        data = {
+            b: {
+                "level": DRINKERS[b].water_sensor.level,
+                "raw": wl.level(RAW_IDX[b])[0],
+                "busy": is_busy(b),
+            }
+            for b in ("pop", "pek")
+        }
+        self._send(200, data)
+
+    def _video(self, key):
+        dev = DEVICES.get(key)
+        if dev is None:
+            self._send(404, {"error": "no such device"})
+            return
+        cam = dev["camera"]
+        if cam not in container.device_ids():
+            self._send(503, {"error": f"camera {cam} not available"})
+            return
+        if not container.select_stream(cam):
+            self._send(503, {"error": f"cannot start camera {cam}"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            for chunk in container.stream_frame(encode=True):
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except Exception:
+            # клиент отключился / камера умерла. Останавливаем ТОЛЬКО этот стрим:
+            # stop_streams() (все) мог бы убить только что запущенный при переключении
+            # новый стрим. stop() идемпотентен — повторный вызов безопасен.
+            try:
+                container.camera_streams[cam].stop()
+            except Exception:
+                pass
+
+    def _manual(self, rest):
+        parts = rest.split("/")
+        if len(parts) != 2:
+            self._send(400, {"error": "bad request"})
+            return
+        key, action = parts
+        dev = DEVICES.get(key)
+        if dev is None:
+            self._send(404, {"error": "no such device"})
+            return
+        birb, btype = dev["birb"], dev["type"]
+        if action not in ACTIONS_BY_TYPE[btype]:
+            self._send(400, {"error": f"bad action '{action}' for {btype}"})
+            return
+
+        if not try_acquire(birb):
+            self._send(409, {"ok": False, "error": "устройство занято (идёт другое действие)"})
+            return
+
+        try:
+            if action == "fill":
+                DRINKERS[birb].fill()
+                msg = "налито"
+            elif action == "empty":
+                DRINKERS[birb].empty()
+                msg = "слито"
+            elif action == "feed":
+                FEEDERS[birb].feed()
+                msg = "покормили"
+            elif action == "empty_box":
+                FEEDERS[birb].empty()
+                msg = "кормушка очищена"
+            else:
+                self._send(400, {"ok": False, "error": "unknown action"})
+                return
+
+            payload = {"ok": True, "msg": msg}
+            if btype == "drinker":
+                payload["level"] = {
+                    "level": DRINKERS[birb].water_sensor.level,
+                    "raw": birbs.water_level.level(RAW_IDX[birb])[0],
+                }
+            self._send(200, payload)
+        except Exception as e:
+            self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+        finally:
+            release(birb)
+
+    def log_message(self, fmt, *args):
+        logger.info("%s %s", self._ip(), fmt % args if args else fmt)
+
+
+# ---------------------------------------------------------------------------
+def main():
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+
+    if settings.web["using_default_password"]:
+        logger.warning(
+            "BIRBS_WEB_PASS / BIRBS_WEB_USER не заданы — используем значения по умолчанию. "
+            "Для внешней сети ОБЯЗАТЕЛЬНО задай их в .env!"
+        )
+
+    start_automation()
+    server_cls = _make_server_class(Handler)
+    port = settings.web["port"]
+    server = server_cls(("0.0.0.0", port), Handler)
+    logger.info(f"birbs web: http://0.0.0.0:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("shutdown")
+    finally:
+        try:
+            container.stop_streams()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
