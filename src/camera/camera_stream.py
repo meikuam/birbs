@@ -21,16 +21,19 @@ class CameraStream:
         self.lock = TimeoutLock()
         self.thread = None
         self.stream_running = False
-        self.error_timeout = 5
+        self.error_timeout = 2
         self.lock_timeout = 2
 
     def stream_frame(self, encode=True):
         while True:
+            if not self.stream_running:
+                raise ReadFrameException("Stream is not running")
             with self.lock.acquire_timeout(timeout=self.lock_timeout) as acquire:
                 if not acquire or self.current_frame is None:
+                    if not self.stream_running:
+                        raise ReadFrameException("Stream is not running")
+                    time.sleep(0.02)
                     continue
-                if self.stream_running is False:
-                    raise ReadFrameException("Stream is not running")
                 image = self.current_frame.copy()
 
             if encode:
@@ -55,11 +58,14 @@ class CameraStream:
             return image
 
     def _stream_function(self):
+        max_errors = 8
+        consecutive_errors = 0
         while self.stream_running:
             try:
                 start = time.perf_counter()
                 image = self.camera.read()
                 elapsed = time.perf_counter() - start
+                consecutive_errors = 0
 
                 if self.print_date:
                     current_time = local_now().strftime("%d.%m.%Y %H:%M:%S")
@@ -86,7 +92,18 @@ class CameraStream:
                         raise TimeoutError("Lock acquire timeout")
 
             except (TimeoutError, ReadFrameException) as e:
-                logging.error(f"{self.camera.source}: read error {e}")
+                if not self.stream_running:
+                    # нас остановили (переключение/stop) — выходим чисто, без reinit,
+                    # чтобы не открыть камеру, которую уже закрывают (Bad file descriptor)
+                    break
+                consecutive_errors += 1
+                if consecutive_errors > max_errors:
+                    logging.error(f"{self.camera.source}: {consecutive_errors} ошибок подряд, остановка стрима")
+                    # помечаем как остановленный: start() сможет перезапустить,
+                    # а потребители stream_frame() вылетят с ошибкой, а не виснут
+                    self.stream_running = False
+                    break
+                logging.error(f"{self.camera.source}: read error {e} ({consecutive_errors})")
                 self.camera.deinitialize()
                 self.camera.initialize()
                 time.sleep(self.error_timeout)

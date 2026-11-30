@@ -5,6 +5,7 @@ import logging
 
 import cv2
 import time
+import threading
 from datetime import datetime
 import numpy as np
 
@@ -47,6 +48,7 @@ class CameraStreamsContianer(metaclass=Singleton):
     def __init__(self):
         self.current_device_id = None
         self.camera_streams = get_available_camera_streams(key_index=True)
+        self._switch_lock = threading.Lock()
 
     def device_ids(self):
         return list(self.camera_streams.keys())
@@ -58,12 +60,16 @@ class CameraStreamsContianer(metaclass=Singleton):
     def select_stream(self, device_id: int):
         if device_id not in self.device_ids():
             return False
-        for idx, cam_stream in self.camera_streams.items():
-            if idx != device_id:
-                cam_stream.stop()
-        logging.info(f"select_stream device {device_id}")
-        self.device_id = device_id
-        self.camera_streams[self.device_id].start()
+        with self._switch_lock:
+            for idx, cam_stream in self.camera_streams.items():
+                if idx != device_id:
+                    cam_stream.stop()
+            logging.info(f"select_stream device {device_id}")
+            # даём ядру V4L2 освободить DMA-буферы старой камеры, иначе новая
+            # откроется на «занятом» пуле буферов -> ENOSPC / Bad file descriptor
+            time.sleep(0.3)
+            self.device_id = device_id
+            self.camera_streams[self.device_id].start()
         return True
 
     def get_frame(self, encode=True):

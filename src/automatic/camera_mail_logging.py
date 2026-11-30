@@ -5,6 +5,8 @@ from typing import Literal
 from src.utils.common import Singleton
 from src.camera.container import CameraStreamsContianer
 from src.mail.ya import send_message
+import logging
+from src.camera.common import ReadFrameException
 
 
 class CameraMailLogging(metaclass=Singleton):
@@ -23,7 +25,13 @@ class CameraMailLogging(metaclass=Singleton):
         device_id = self.device_mapping[birb_id][device_type]
         stream_select_state = self.camera_container.select_stream(device_id)
         if stream_select_state:
-            return next(self.camera_container.stream_frame(encode=False))
+            try:
+                return next(self.camera_container.stream_frame(encode=False))
+            except Exception as e:
+                # камера мертва / не успела отдать кадр — не роняем автоматику,
+                # log_stream_frame() уйдёт на текстовое сообщение
+                logging.error(f"{birb_id} {device_type}: get_frame_from_stream error: {e}")
+                return None
         else:
             return None
 
