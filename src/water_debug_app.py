@@ -1,17 +1,20 @@
 """
 Минимальный веб-сервер для отладки уровня воды.
+Уровень обновляется каждые 300мс, во время fill/empty тоже.
 Запуск из корня проекта: python src/water_debug_app.py [порт]  (порт по умолчанию 9001)
 """
 import sys
 sys.path.append('.')
 
 import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from src.hardware.birbs import Birbs
 
 birbs = Birbs()
 DRINKERS = {"pop": birbs.pop_drinker, "pek": birbs.pek_drinker}
+BUSY = {b: False for b in DRINKERS}
 
 PAGE = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>birbs water</title>
@@ -28,7 +31,7 @@ PAGE = """<!DOCTYPE html>
 function cmd(b, a) {
   fetch("/" + b + "/" + a, { method: "POST" })
     .then(r => r.json())
-    .then(x => alert(x.ok ? "ok" : "error: " + x.error));
+    .then(x => { if (!x.ok) alert("error: " + x.error); });
 }
 for (const b of ["pop", "pek"]) {
   document.getElementById(b).innerHTML =
@@ -36,17 +39,32 @@ for (const b of ["pop", "pek"]) {
     `<button onclick="cmd('${b}', 'fill')">fill</button> ` +
     `<button onclick="cmd('${b}', 'empty')">empty</button>`;
 }
-setInterval(() => fetch("/levels")
-  .then(r => r.json())
-  .then(d => { for (const b in d) document.getElementById(b + "_lv").textContent = d[b]; }), 1000);
+function tick() {
+  fetch("/levels").then(r => r.json()).then(d => {
+    for (const b in d)
+      document.getElementById(b + "_lv").textContent = d[b].level + (d[b].busy ? " ..." : "");
+  });
+}
+tick();
+setInterval(tick, 300);
 </script></body></html>"""
+
+
+def run(birb_id, action):
+    BUSY[birb_id] = True
+    try:
+        getattr(DRINKERS[birb_id], action)()
+    finally:
+        BUSY[birb_id] = False
 
 
 class H(BaseHTTPRequestHandler):
 
-    def reply(self, code, text):
+    def reply(self, code, text, **headers):
         b = text.encode()
         self.send_response(code)
+        for k, v in headers.items():
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
@@ -55,18 +73,20 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/":
             self.reply(200, PAGE)
         elif self.path == "/levels":
-            self.reply(200, json.dumps({b: d.water_sensor.level for b, d in DRINKERS.items()}))
+            data = {b: {"level": d.water_sensor.level, "busy": BUSY[b]} for b, d in DRINKERS.items()}
+            self.reply(200, json.dumps(data), **{"Cache-Control": "no-store"})
         else:
             self.reply(404, "not found")
 
     def do_POST(self):
         parts = self.path.strip("/").split("/")
         if len(parts) == 2 and parts[0] in DRINKERS and parts[1] in ("fill", "empty"):
-            try:
-                getattr(DRINKERS[parts[0]], parts[1])()
-                self.reply(200, json.dumps({"ok": True}))
-            except Exception as e:
-                self.reply(500, json.dumps({"error": str(e)}))
+            birb_id, action = parts
+            if BUSY[birb_id]:
+                self.reply(409, json.dumps({"ok": False, "error": f"{birb_id} is busy"}))
+            else:
+                threading.Thread(target=run, args=(birb_id, action), daemon=True).start()
+                self.reply(200, json.dumps({"ok": True, "msg": f"{birb_id} {action} started"}))
         else:
             self.reply(404, "not found")
 
@@ -74,4 +94,4 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 9001
     print(f"http://0.0.0.0:{port}")
-    ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
+    HTTPServer(("0.0.0.0", port), H).serve_forever()
