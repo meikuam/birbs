@@ -46,6 +46,17 @@ mail = {
     "queue_check_interval": float(os.environ.get("BIRBS_MAIL_QUEUE_CHECK_INTERVAL", "5")),
 }
 
+# Прослушивание микрофона (src/birbs_app.py, GET /api/audio/listen):
+# arecord (alsa-utils) стримит PCM S16_LE в браузер ("слушать/не слушать"
+# на странице ручного управления). device — ALSA-устройство:
+# "default" (обычно хватает) или конкретное из `arecord -l`,
+# например "hw:0,0" / "plughw:1,0".
+audio = {
+    "device": os.environ.get("BIRBS_AUDIO_DEVICE", "default"),
+    "rate": int(os.environ.get("BIRBS_AUDIO_RATE", "44100")),
+    "channels": int(os.environ.get("BIRBS_AUDIO_CHANNELS", "1")),
+}
+
 # "Дополнительная камера" (src/birbs_app.py): reverse-прокси
 # /extra-camera[/...] -> target[/...] (только для залогиненных).
 proxy = {

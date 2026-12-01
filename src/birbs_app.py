@@ -12,9 +12,11 @@ AutomaticDrinkerUpdater / AutomaticFeederUpdater). Запускать ВМЕСТ
 Страницы:
   * логин (логин/пароль из .env), автобан IP при провалах/странных запросах;
     неавторизованным страницы редиректят на страницу логина;
-  * Ручное управление: выбор из 4 устройств, кнопка
+  * Ручное управление: выбор из 4 устройств, кнопки
     «запустить/остановить стрим» (камера + опрос уровня воды живут только
-    пока стрим запущен — OrangePi не нагружается зря),
+    пока стрим запущен — OrangePi не нагружается зря) и
+    «слушать/не слушать» (микрофон OrangePi -> браузер, живой аудио-стрим:
+    arecord работает только пока слушаем),
     кнопки (кормушка: покормить/очистить, поилка: налить/слить);
   * Автоматика: редактирование параметров 4 апдейтеров + применить;
   * Камеры: маппинг устройство -> /dev/videoN;
@@ -56,6 +58,7 @@ from src.automatic.automatic_mail import (
 from src.automatic.config_store import save_config, load_config
 from src.mail.queue import mail_queue
 from src.web.auth import AuthState
+from src.audio.microphone import AudioCapture, AudioCaptureError
 
 logger = logging.getLogger(name=__name__)
 
@@ -437,6 +440,94 @@ function toggleStream() {
   if (streaming) stopStream(); else startStream();
 }
 
+// --- прослушивание микрофона (живой аудио-стрим с OrangePi) ---
+// Сервер шлёт сырой PCM S16_LE mono (rate = AUDIO_RATE). Чанки складываем
+// в AudioBuffer и запускаем бэктубэк в Web Audio API — браузер играет «на лету».
+const AUDIO_RATE = __AUDIO_RATE__;
+let listening = false, audioCtx = null, audioReader = null, audioNext = 0, audioPumping = false;
+
+function setListenBtn() {
+  document.getElementById("listen-btn").textContent = listening ? "не слушать" : "слушать";
+}
+
+function setListenNote(text, cls) {
+  const n = document.getElementById("listen-note");
+  n.className = "result" + (cls ? " " + cls : "");
+  n.textContent = text;
+}
+
+async function startListen() {
+  if (listening) return;
+  setListenNote("подключаюсь к микрофону…");
+  let resp;
+  try { resp = await fetch("/api/audio/listen"); }
+  catch (e) { setListenNote("нет соединения с сервером", "bad"); return; }
+  if (resp.status === 401 || resp.status === 403) { location.href = "/"; return; }
+  if (!resp.ok || !resp.body) {
+    let msg = "HTTP " + resp.status;
+    try { msg = (await resp.json()).error || msg; } catch (_) {}
+    setListenNote("не удалось начать: " + msg, "bad");
+    return;
+  }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  audioCtx = new AC({ sampleRate: AUDIO_RATE });
+  await audioCtx.resume();
+  audioNext = audioCtx.currentTime + 0.1;
+  audioReader = resp.body.getReader();
+  listening = true;
+  setListenBtn();
+  setListenNote("слушаю… остановка — «не слушать»");
+  pumpAudio();
+}
+
+async function pumpAudio() {
+  if (audioPumping) return;
+  audioPumping = true;
+  try {
+    while (listening && audioReader) {
+      let res;
+      try { res = await audioReader.read(); }
+      catch (e) { break; }
+      if (res.done || !res.value) break;
+      feedAudio(res.value);
+    }
+  } finally {
+    audioPumping = false;
+    if (listening) stopListen("стрим прерван");
+  }
+}
+
+function feedAudio(u8) {
+  if (!audioCtx) return;
+  const n = Math.floor(u8.byteLength / 2);
+  if (!n) return;
+  const clean = new Uint8Array(n * 2);   // копия: выравнивание гарантированно чётное
+  clean.set(u8.subarray(0, n * 2));
+  const i16 = new Int16Array(clean.buffer);
+  const f32 = new Float32Array(n);
+  for (let i = 0; i < n; i++) f32[i] = i16[i] / 32768;
+  const buf = audioCtx.createBuffer(1, n, audioCtx.sampleRate);
+  buf.copyToChannel(f32, 0);
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  src.connect(audioCtx.destination);
+  if (audioNext < audioCtx.currentTime) audioNext = audioCtx.currentTime;
+  src.start(audioNext);
+  audioNext += buf.duration;
+}
+
+function stopListen(msg) {
+  listening = false;
+  if (audioReader) { try { audioReader.cancel().catch(() => {}); } catch (_) {} audioReader = null; }
+  if (audioCtx) { try { audioCtx.close(); } catch (_) {} audioCtx = null; }
+  setListenBtn();
+  setListenNote(msg || "прослушивание остановлено");
+}
+
+function toggleListen() {
+  if (listening) stopListen(); else startListen();
+}
+
 async function doAction(key, action) {
   const res = document.getElementById("action-result");
   res.className = "result"; res.textContent = "выполняется…";
@@ -545,6 +636,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("save-auto").onclick = saveAuto;
   document.getElementById("save-cameras").onclick = saveCameras;
   document.getElementById("stream-btn").onclick = toggleStream;
+  document.getElementById("listen-btn").onclick = toggleListen;
   const devWrap = document.getElementById("devices");
   for (const [key, d] of Object.entries(DEVICES)) {
     const b = document.createElement("button");
@@ -565,7 +657,7 @@ document.addEventListener("DOMContentLoaded", () => {
 </header>
 <main>
   <section class="panel">
-    <h2>Ручное управление <button id="stream-btn" class="btn">запустить стрим</button></h2>
+    <h2>Ручное управление <button id="stream-btn" class="btn">запустить стрим</button> <button id="listen-btn" class="btn">слушать</button></h2>
     <div class="devices" id="devices"></div>
     <div class="video-wrap">
       <img id="video" alt="видео" style="display:none">
@@ -574,6 +666,7 @@ document.addEventListener("DOMContentLoaded", () => {
     <div id="actions" class="actions"></div>
     <div id="water" class="water hidden"></div>
     <div id="action-result" class="result"></div>
+    <div id="listen-note" class="result"></div>
   </section>
   <section class="panel">
     <h2>Автоматика <button id="save-auto" class="btn">применить</button></h2>
@@ -588,7 +681,9 @@ document.addEventListener("DOMContentLoaded", () => {
 </main>
 <script>__JS__</script>
 </body></html>"""
-    body = body.replace("__CSS__", CSS).replace("__JS__", js.replace("__DEVICES__", devices_js))
+    body = body.replace("__CSS__", CSS).replace(
+        "__JS__", js.replace("__DEVICES__", devices_js).replace("__AUDIO_RATE__", str(settings.audio["rate"]))
+    )
     return body
 
 
@@ -844,8 +939,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # далее — только авторизованные:
-        # страницы без сессии редиректят на логин (без учёта в автобане),
-        # API — 401 + неудача в счётчик (зоны сканера)
+        # страницы без сессии редиректят на логин, API — 401;
+        # в автобан попадают только неудачные попытки логина (401 на API —
+        # нет: открытые вкладки шлют пачки API-запросов, а после рестарта
+        # сервиса сессия сгорает и вкладки давали ложный бан)
         if not self._authed():
             if path.startswith("/api/"):
                 self._reject_auth()
@@ -889,6 +986,8 @@ class Handler(BaseHTTPRequestHandler):
             self._levels()
         elif path.startswith("/api/video/"):
             self._video(path[len("/api/video/"):])
+        elif path == "/api/audio/listen":
+            self._audio_listen()
         else:
             self._send(404, {"error": "not found"})
 
@@ -1139,6 +1238,45 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"ok": False, "error": f"stop failed: {e}"})
             return
         self._send(200, {"ok": True})
+
+    def _audio_listen(self):
+        """Микрофон OrangePi -> браузер: живой поток PCM S16_LE без сжатия.
+
+        JS на странице управления читает поток (fetch + ReadableStream) и
+        кидает чанки в Web Audio API, браузер воспроизводит «на лету».
+        Клиент закрыл соединение («не слушать») -> arecord убивается,
+        OrangePi не жует CPU. Запуск/остановка симметричные, как у стрима.
+        """
+        cap = AudioCapture(
+            settings.audio["device"],
+            settings.audio["rate"],
+            settings.audio["channels"],
+        )
+        try:
+            cap.start()
+        except AudioCaptureError as e:
+            logger.error(f"audio listen: {e}")
+            self._send(503, {"error": str(e)})
+            return
+        try:
+            self.send_response(200)
+            self.send_header(
+                "Content-Type",
+                f"audio/L16; rate={settings.audio['rate']}; channels={settings.audio['channels']}",
+            )
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")  # если появится nginx
+            self.end_headers()
+            logger.info(f"audio listen: started (device={settings.audio['device']}, from {self._ip()})")
+            for chunk in cap.chunks():
+                self.wfile.write(chunk)
+        except OSError:
+            # клиент ушёл (BrokenPipe/ConnectionReset) — это норма
+            logger.info(f"audio listen: client disconnected ({self._ip()})")
+        except Exception as e:
+            logger.error(f"audio listen: stream error: {e}")
+        finally:
+            cap.stop()
 
     def _manual(self, rest):
         parts = rest.split("/")

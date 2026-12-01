@@ -327,3 +327,22 @@ systemctl status birbs        # статус
 journalctl -u birbs -f        # логи в реальном времени
 systemctl is-enabled birbs    # должно быть: enabled
 ```
+
+## прослушивание микрофона
+
+Во вкладке «Ручное управление» — кнопка «слушать/не слушать»: микрофон
+OrangePi стримится в браузер (сырой PCM через Web Audio API). Запись
+(`arecord`) живёт только пока слушаем.
+
+```
+sudo apt install alsa-utils   # если нет arecord
+arecord -l                    # список ALSA-устройств, если «default» не тот
+```
+
+переменные в `.env` (опционально):
+
+```
+BIRBS_AUDIO_DEVICE=default    # или hw:0,0 / plughw:1,0 из arecord -l
+BIRBS_AUDIO_RATE=44100
+BIRBS_AUDIO_CHANNELS=1
+```
