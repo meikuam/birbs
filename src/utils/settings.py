@@ -36,6 +36,16 @@ history = {
     "max_log_lines": int(os.environ.get("BIRBS_HISTORY_MAX_LOG_LINES", "2000")),
 }
 
+# Почта (src/mail/queue.py): сообщения копим в очереди и отправляем пачкой,
+# когда наступит одно из:
+#   * в очереди >= N сообщений (queue_max_messages);
+#   * первому сообщению в очереди исполнилось >= T секунд (queue_max_age_seconds).
+mail = {
+    "queue_max_messages": int(os.environ.get("BIRBS_MAIL_QUEUE_MAX", "20")),
+    "queue_max_age_seconds": int(os.environ.get("BIRBS_MAIL_QUEUE_MAX_AGE", "300")),
+    "queue_check_interval": float(os.environ.get("BIRBS_MAIL_QUEUE_CHECK_INTERVAL", "5")),
+}
+
 # Конфиг приложения (src/birbs_app.py): файл с параметрами автоматики и камер.
 config = {
     "file": os.environ.get("BIRBS_CONFIG_FILE") or str(project_root() / "config.json"),

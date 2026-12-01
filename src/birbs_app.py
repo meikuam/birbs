@@ -13,7 +13,13 @@ AutomaticDrinkerUpdater / AutomaticFeederUpdater). Запускать ВМЕСТ
     уровень воды + ошибки;
   * Автоматика: редактирование параметров 4 апдейтеров + применить;
   * Камеры: маппинг устройство -> /dev/videoN;
+  * Почта: очередь сообщений — пачкой по максимуму (BIRBS_MAIL_QUEUE_MAX)
+    или по возрасту первого (BIRBS_MAIL_QUEUE_MAX_AGE) + "отправить сейчас";
   * История: снимки (папка history/images) + лог событий.
+
+Почта (src/mail/queue.py): сообщения копятся в очереди (в памяти — только
+ссылки на файлы в папке истории, байты подгружаются при отправке) и уходят
+ОДНИМ письмом: в теле — строки лога, во вложениях — изображения.
 
 Параметры автоматики и маппинг камер сохраняются в файл (config.json,
 BIRBS_CONFIG_FILE) и восстанавливаются при старте.
@@ -40,6 +46,7 @@ from src.automatic.automatic_mail import (
     history,
 )
 from src.automatic.config_store import save_config, load_config
+from src.mail.queue import mail_queue
 from src.web.auth import AuthState
 
 logger = logging.getLogger(name=__name__)
@@ -484,10 +491,25 @@ async function saveCameras() {
   }
 }
 
+async function loadMail() {
+  const el = document.getElementById("mail-status");
+  const r = await api("/api/mail");
+  if (r.data) el.textContent = "в очереди: " + r.data.pending +
+    " — пачка уходит при " + r.data.max_messages + " сообщениях или через " + r.data.max_age_seconds + " сек";
+}
+
+async function flushMail() {
+  const res = document.getElementById("mail-result");
+  const r = await api("/api/mail/flush", { method: "POST" });
+  if (r.status === 200) { res.className = "result ok"; res.textContent = "отправлено сообщений: " + r.data.sent; loadMail(); }
+  else { res.className = "result bad"; res.textContent = "ошибка: " + (r.data.error || ("HTTP " + r.status)); }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("logout").onclick = async () => { await api("/logout", { method: "POST" }); location.href = "/"; };
   document.getElementById("save-auto").onclick = saveAuto;
   document.getElementById("save-cameras").onclick = saveCameras;
+  document.getElementById("mail-flush").onclick = flushMail;
   const devWrap = document.getElementById("devices");
   for (const [key, d] of Object.entries(DEVICES)) {
     const b = document.createElement("button");
@@ -497,6 +519,8 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   loadAuto();
   loadCameras();
+  loadMail();
+  setInterval(loadMail, 10000);
   pick("pek_drinker");
 });
 """
@@ -527,6 +551,11 @@ document.addEventListener("DOMContentLoaded", () => {
     <h2>Камеры <button id="save-cameras" class="btn">сохранить</button></h2>
     <div id="camera-forms"></div>
     <div id="cameras-result" class="result"></div>
+  </section>
+  <section class="panel">
+    <h2>Почта <button id="mail-flush" class="btn">отправить сейчас</button></h2>
+    <div id="mail-status" class="note">…</div>
+    <div id="mail-result" class="result"></div>
   </section>
 </main>
 <script>__JS__</script>
@@ -705,6 +734,12 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif path == "/api/auto":
             self._send(200, auto_payload())
+        elif path == "/api/mail":
+            self._send(200, {
+                "pending": mail_queue.pending(),
+                "max_messages": mail_queue.max_messages,
+                "max_age_seconds": mail_queue.max_age.total_seconds(),
+            })
         elif path == "/api/devices":
             self._send(200, {"devices": {k: v for k, v in DEVICES.items()}})
         elif path == "/api/levels":
@@ -768,6 +803,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 history.log(f"cameras mapping rejected: {result}")
             self._send(200, {"ok": any(v == "ok" for v in result.values()), "result": result, "mapping": cameras_payload()})
+        elif path == "/api/mail/flush":
+            # отправить накопленное прямо сейчас (не дожидаясь лимитов очереди)
+            try:
+                sent = mail_queue.flush()
+            except Exception as e:
+                self._send(500, {"ok": False, "error": str(e)})
+                return
+            self._send(200, {"ok": True, "sent": sent})
         elif path.startswith("/api/manual/"):
             self._manual(path[len("/api/manual/"):])
         else:

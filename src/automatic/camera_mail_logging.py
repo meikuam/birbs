@@ -4,7 +4,7 @@ from typing import Literal
 
 from src.utils.common import Singleton
 from src.camera.container import CameraStreamsContianer
-from src.mail.ya import send_message
+from src.mail.queue import mail_queue
 import logging
 from src.camera.common import ReadFrameException
 
@@ -44,20 +44,21 @@ class CameraMailLogging(metaclass=Singleton):
     ):
         frame = self.get_frame_from_stream(birb_id=birb_id, device_type=device_type)
         note = alt_text or "frame"
+        image_name = None
         if frame is not None:
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            send_message(image_array=frame, message=alt_text)
-        else:
+            # сохраняем локально (папка истории) — почта возьмёт ссылку на файл
+            if self.history is not None:
+                image_name = self.history.save_image(frame, f"{birb_id}-{device_type}")
+        if image_name is None:
             note = f"{note} (no image)"
-            if alt_text:
-                send_message(message=f"{birb_id}, {device_type}: {alt_text}")
-        # история (папка + лог) независимо от того, ушла ли почта
+        # почта: в очередь — текст + имя файла (в памяти не держим байты)
+        mail_queue.enqueue(text=f"{birb_id}, {device_type}: {note}", image_name=image_name)
+        # история (лог) независимо от того, уйдёт ли почта
         if self.history is not None:
             self.history.log(f"{birb_id} {device_type}: {note}")
-            if frame is not None:
-                self.history.save_image(frame, f"{birb_id}-{device_type}")
 
     async def log_message(self, text: str = None):
-        send_message(message=text)
+        mail_queue.enqueue(text=text)
         if self.history is not None and text:
             self.history.log(text)
