@@ -89,6 +89,18 @@ class MailQueue:
         with self._cond:
             return len(self._items)
 
+    def snapshot(self) -> list:
+        """Снимок очереди в JSON-совместимом виде (для страницы /mail)."""
+        with self._cond:
+            return [
+                {
+                    "text": it.text,
+                    "image_name": it.image_name,
+                    "created": it.created.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                for it in self._items
+            ]
+
     def stop(self) -> None:
         """Остановить фоновый поток (навсегда). Остаток можно отправить flush()."""
         with self._cond:

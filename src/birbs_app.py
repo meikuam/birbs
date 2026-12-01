@@ -8,18 +8,22 @@ AutomaticDrinkerUpdater / AutomaticFeederUpdater). Запускать ВМЕСТ
 
 Страницы:
   * логин (логин/пароль из .env), автобан IP при провалах/странных запросах;
+    неавторизованным страницы редиректят на страницу логина;
   * Ручное управление: выбор из 4 устройств, видео с его камеры,
     кнопки (кормушка: покормить/очистить, поилка: налить/слить),
     уровень воды + ошибки;
   * Автоматика: редактирование параметров 4 апдейтеров + применить;
   * Камеры: маппинг устройство -> /dev/videoN;
-  * Почта: очередь сообщений — пачкой по максимуму (BIRBS_MAIL_QUEUE_MAX)
-    или по возрасту первого (BIRBS_MAIL_QUEUE_MAX_AGE) + "отправить сейчас";
-  * История: снимки (папка history/images) + лог событий.
+  * Почта (/mail): очередь (изображения + сообщения) + "отправить сейчас";
+  * История (/history): снимки (папка history/images) + лог событий;
+  * Дополнительная камера (/extra-camera): reverse-прокси на
+    BIRBS_PROXY_TARGET (по умолчанию http://192.168.0.140).
 
 Почта (src/mail/queue.py): сообщения копятся в очереди (в памяти — только
 ссылки на файлы в папке истории, байты подгружаются при отправке) и уходят
 ОДНИМ письмом: в теле — строки лога, во вложениях — изображения.
+Ошибки поилок/кормушек логируются ВСЕГДА (история + почта),
+уровень воды фиксируется до и после наполнения/слива.
 
 Параметры автоматики и маппинг камер сохраняются в файл (config.json,
 BIRBS_CONFIG_FILE) и восстанавливаются при старте.
@@ -82,6 +86,13 @@ ACTIONS_BY_TYPE = {
 }
 
 MAX_BODY = 1024 * 1024  # 1 МБ — защита от мусорных/огромных тел
+
+# Хоп-по-хоп заголовки + то, что цели не передаём (наша сессия, хост и т.п.)
+PROXY_HOP_HEADERS = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade", "host",
+    "content-length", "accept-encoding", "cookie",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -282,8 +293,8 @@ main { display:flex; flex-wrap:wrap; gap:1rem; padding:1rem; }
 .dev.sel { background:var(--acc); border-color:var(--acc); color:#fff; }
 .video-wrap { position:relative; background:#000; border-radius:10px; overflow:hidden; }
 #video { width:100%; display:block; min-height:120px; }
-.note { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
-        color:var(--mut); font-size:.9rem; }
+.note { color:var(--mut); font-size:.9rem; }
+.video-wrap .note { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; }
 .hidden { display:none !important; }
 .actions { display:flex; flex-wrap:wrap; gap:.6rem; margin-top:.8rem; }
 .btn { background:var(--acc); color:#fff; border:none; border-radius:8px;
@@ -318,6 +329,13 @@ a { color:var(--acc); }
           white-space:pre-wrap; word-break:break-word; }
 .hist-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:.8rem; }
 .hist-head h2 { margin:0; }
+.qitem { border:1px solid #2f3846; border-radius:10px; padding:.6rem .8rem; margin-bottom:.6rem;
+         display:flex; gap:.8rem; align-items:flex-start; }
+.qitem .qmain { flex:1; min-width:0; }
+.qmeta { color:var(--mut); font-size:.78rem; margin-bottom:.25rem; }
+.qmeta b { color:var(--fg); font-weight:600; }
+.qtext { font-size:.9rem; line-height:1.4; word-break:break-word; }
+.qimg img { width:120px; border-radius:8px; border:1px solid #2f3846; display:block; }
 """
 
 LOGIN_PAGE = """<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
@@ -491,25 +509,10 @@ async function saveCameras() {
   }
 }
 
-async function loadMail() {
-  const el = document.getElementById("mail-status");
-  const r = await api("/api/mail");
-  if (r.data) el.textContent = "в очереди: " + r.data.pending +
-    " — пачка уходит при " + r.data.max_messages + " сообщениях или через " + r.data.max_age_seconds + " сек";
-}
-
-async function flushMail() {
-  const res = document.getElementById("mail-result");
-  const r = await api("/api/mail/flush", { method: "POST" });
-  if (r.status === 200) { res.className = "result ok"; res.textContent = "отправлено сообщений: " + r.data.sent; loadMail(); }
-  else { res.className = "result bad"; res.textContent = "ошибка: " + (r.data.error || ("HTTP " + r.status)); }
-}
-
 document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("logout").onclick = async () => { await api("/logout", { method: "POST" }); location.href = "/"; };
   document.getElementById("save-auto").onclick = saveAuto;
   document.getElementById("save-cameras").onclick = saveCameras;
-  document.getElementById("mail-flush").onclick = flushMail;
   const devWrap = document.getElementById("devices");
   for (const [key, d] of Object.entries(DEVICES)) {
     const b = document.createElement("button");
@@ -519,8 +522,6 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   loadAuto();
   loadCameras();
-  loadMail();
-  setInterval(loadMail, 10000);
   pick("pek_drinker");
 });
 """
@@ -528,7 +529,7 @@ document.addEventListener("DOMContentLoaded", () => {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>birbs — контроль</title><style>__CSS__</style></head><body>
 <header><h1>birbs — контроль</h1>
-<div class="hdr-right"><a href="/">сменить аккаунт</a><a href="/history">история</a><button id="logout" class="btn">выйти</button></div>
+<div class="hdr-right"><a href="/">сменить аккаунт</a><a href="/mail">почта</a><a href="/history">история</a><a href="/extra-camera" target="_blank">дополнительная камера</a><button id="logout" class="btn">выйти</button></div>
 </header>
 <main>
   <section class="panel">
@@ -551,11 +552,6 @@ document.addEventListener("DOMContentLoaded", () => {
     <h2>Камеры <button id="save-cameras" class="btn">сохранить</button></h2>
     <div id="camera-forms"></div>
     <div id="cameras-result" class="result"></div>
-  </section>
-  <section class="panel">
-    <h2>Почта <button id="mail-flush" class="btn">отправить сейчас</button></h2>
-    <div id="mail-status" class="note">…</div>
-    <div id="mail-result" class="result"></div>
   </section>
 </main>
 <script>__JS__</script>
@@ -589,6 +585,8 @@ def _history_page() -> str:
 <header><h1>birbs — история</h1>
 <div class="hdr-right">
   <a href="/">← управление</a>
+  <a href="/mail">почта</a>
+  <a href="/extra-camera" target="_blank">дополнительная камера</a>
   <button onclick="location.reload()" class="btn">обновить</button>
   <button id="logout" class="btn">выйти</button>
 </div>
@@ -608,6 +606,91 @@ document.getElementById("logout").onclick = async () => {{
   await fetch("/logout", {{ method: "POST" }});
   location.href = "/";
 }};
+</script>
+</body></html>"""
+
+
+def _mail_page() -> str:
+    """Страница "почта": очередь сообщений (текст + снимки) + отправка сейчас."""
+    import html as _html
+    items = list(reversed(mail_queue.snapshot()))  # новые сверху
+    if items:
+        rows = ""
+        for it in items:
+            thumb = ""
+            if it["image_name"]:
+                name = _html.escape(it["image_name"])
+                thumb = (f'<a class="qimg" href="/history/image/{name}" target="_blank">'
+                         f'<img src="/history/image/{name}" loading="lazy" alt=""></a>')
+            rows += (
+                f'<div class="qitem">'
+                f'<div class="qmain"><div class="qmeta"><b>{_html.escape(it["created"])}</b></div>'
+                f'<div class="qtext">{_html.escape(it["text"] or "—")}</div></div>'
+                f"{thumb}"
+                f"</div>"
+            )
+    else:
+        rows = '<div class="note" style="padding:1rem">очередь пуста — сообщения появятся при событиях автоматики</div>'
+    max_age = int(mail_queue.max_age.total_seconds())
+    return f"""<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>birbs — почта</title><style>{CSS}</style></head><body>
+<header><h1>birbs — почта</h1>
+<div class="hdr-right">
+  <a href="/">← управление</a>
+  <a href="/history">история</a>
+  <a href="/extra-camera" target="_blank">дополнительная камера</a>
+  <button id="logout" class="btn">выйти</button>
+</div>
+</header>
+<main>
+  <section class="panel">
+    <h2>Очередь <button id="mail-flush" class="btn">отправить сейчас</button></h2>
+    <div id="mail-status" class="note">в очереди: {len(items)} — пачка уходит при {mail_queue.max_messages}
+      сообщениях или через {max_age} сек после первого</div>
+    <div id="mail-result" class="result"></div>
+    <div id="queue" style="margin-top:.8rem">{rows}</div>
+  </section>
+</main>
+<script>
+async function api(path, opts) {{
+  const r = await fetch(path, opts);
+  let data = {{}}; try {{ data = await r.json(); }} catch (_) {{}}
+  return {{ status: r.status, data }};
+}}
+function esc(s) {{
+  return String(s).replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c]));
+}}
+async function loadMail() {{
+  const r = await api("/api/mail");
+  const d = r.data || {{}};
+  document.getElementById("mail-status").textContent =
+    "в очереди: " + d.pending + " — пачка уходит при " + d.max_messages +
+    " сообщениях или через " + Math.round(d.max_age_seconds) + " сек после первого";
+  const wrap = document.getElementById("queue");
+  const items = d.items || [];
+  if (!items.length) {{ wrap.innerHTML = '<div class="note" style="padding:1rem">очередь пуста</div>'; return; }}
+  wrap.innerHTML = items.slice().reverse().map(it =>
+    '<div class="qitem"><div class="qmain">' +
+    '<div class="qmeta"><b>' + esc(it.created) + '</b></div>' +
+    '<div class="qtext">' + esc(it.text || "—") + '</div></div>' +
+    (it.image_name ? '<a class="qimg" href="/history/image/' + encodeURIComponent(it.image_name) + '" target="_blank">' +
+    '<img src="/history/image/' + encodeURIComponent(it.image_name) + '" loading="lazy" alt=""></a>' : "") +
+    '</div>').join("");
+}}
+document.getElementById("logout").onclick = async () => {{
+  await fetch("/logout", {{ method: "POST" }});
+  location.href = "/";
+}};
+document.getElementById("mail-flush").onclick = async () => {{
+  const res = document.getElementById("mail-result");
+  const r = await api("/api/mail/flush", {{ method: "POST" }});
+  if (r.status === 200) {{ res.className = "result ok"; res.textContent = "отправлено сообщений: " + r.data.sent; }}
+  else {{ res.className = "result bad"; res.textContent = "ошибка: " + (r.data.error || ("HTTP " + r.status)); }}
+  loadMail();
+}};
+loadMail();
+setInterval(loadMail, 10000);
 </script>
 </body></html>"""
 
@@ -681,10 +764,17 @@ class Handler(BaseHTTPRequestHandler):
         return auth.valid_session(self._session())
 
     def _reject_auth(self):
-        # несанкционированный доступ (сканер/прозонд) -> в счётчик неудач
+        # несанкционированный доступ (сканер/прозонд API) -> в счётчик неудач
         self._note_bad()
         self._send(401, {"error": "unauthorized"},
                    extra={"Set-Cookie": "session=; Path=/; Max-Age=0"})
+
+    def _redirect_login(self):
+        # страница (не API) без сессии -> спокойно на страницу логина
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
     def _banned(self) -> bool:
         if auth.is_banned(self._ip()):
@@ -710,13 +800,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, LOGIN_PAGE.replace("__CSS__", CSS), ctype="text/html; charset=utf-8")
             return
 
-        # далее — только авторизованные
+        # далее — только авторизованные:
+        # страницы без сессии редиректят на логин (без учёта в автобане),
+        # API — 401 + неудача в счётчик (зоны сканера)
         if not self._authed():
-            self._reject_auth()
+            if path.startswith("/api/"):
+                self._reject_auth()
+            else:
+                self._redirect_login()
             return
 
         if path == "/history":
             self._send(200, _history_page(), ctype="text/html; charset=utf-8")
+        elif path == "/mail":
+            self._send(200, _mail_page(), ctype="text/html; charset=utf-8")
         elif path == "/api/history":
             self._send(200, {
                 "dir": str(history.base_dir),
@@ -739,7 +836,10 @@ class Handler(BaseHTTPRequestHandler):
                 "pending": mail_queue.pending(),
                 "max_messages": mail_queue.max_messages,
                 "max_age_seconds": mail_queue.max_age.total_seconds(),
+                "items": mail_queue.snapshot(),
             })
+        elif path.startswith("/extra-camera"):
+            self._proxy()
         elif path == "/api/devices":
             self._send(200, {"devices": {k: v for k, v in DEVICES.items()}})
         elif path == "/api/levels":
@@ -767,6 +867,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/logout":
             self._logout()
+        elif path.startswith("/extra-camera"):
+            # прокси: страница по другой стороне может и POST шлать
+            self._proxy()
         elif path == "/api/auto":
             body = self._json()
             if body is None:
@@ -841,6 +944,77 @@ class Handler(BaseHTTPRequestHandler):
         if tok:
             auth.delete_session(tok)
         self._send(200, {"ok": True}, extra={"Set-Cookie": "session=; Path=/; Max-Age=0"})
+
+    def _proxy(self):
+        """Reverse-прокси: /extra-camera[/...] -> settings.proxy['target'][/...].
+
+        Ответ цели стримится в клиент по кускам (работает и с MJPEG —
+        пока цель шлёт кадры, соединение живо). Только для залогиненных
+        (маршрут выше уже проверяет сессию).
+        """
+        import urllib.error
+        import urllib.request
+
+        root = settings.proxy["target"].rstrip("/")
+        path_part, _, query = self.path.partition("?")
+        prefix = "/extra-camera"
+        if path_part in (prefix, prefix + "/"):
+            target_path = "/"
+        elif path_part.startswith(prefix + "/"):
+            target_path = path_part[len(prefix):]
+        else:
+            self._send(404, {"error": "not found"})
+            return
+        url = root + target_path
+        if query:
+            url += "?" + query
+
+        headers = {
+            k: v for k, v in self.headers.items()
+            if k.lower() not in PROXY_HOP_HEADERS
+        }
+        body = None
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            n = 0
+        if n > 0:
+            body = self.rfile.read(min(n, MAX_BODY))
+
+        try:
+            req = urllib.request.Request(url, data=body, method=self.command, headers=headers)
+            resp = urllib.request.urlopen(req, timeout=settings.proxy["timeout"])
+        except urllib.error.HTTPError as e:
+            # цель ответила ошибкой — показываем её как есть
+            data = e.read()
+            ctype = e.headers.get("Content-Type", "text/plain; charset=utf-8")
+            self._send(e.code, data, ctype=ctype)
+            return
+        except Exception as e:
+            self._send(502, {"error": f"прокси: {root} недоступен ({type(e).__name__}: {e})"})
+            return
+
+        try:
+            self.send_response(resp.status)
+            for k, v in resp.headers.items():
+                if k.lower() in PROXY_HOP_HEADERS:
+                    continue
+                self.send_header(k, v)
+            self.end_headers()
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except Exception:
+            # клиент ушёл / цель оборвала поток — просто рвём соединение
+            self.close_connection = True
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
     def _history_image(self, name):
         import posixpath
@@ -940,14 +1114,21 @@ class Handler(BaseHTTPRequestHandler):
 
             payload = {"ok": True, "msg": msg}
             if btype == "drinker":
-                payload["level"] = {
-                    "level": DRINKERS[birb].water_sensor.level,
-                    "raw": birbs.water_level.level(RAW_IDX[birb])[0],
-                }
-            history.log(f"manual: {key} {action} — {msg}")
+                level = DRINKERS[birb].water_sensor.level
+                raw = birbs.water_level.level(RAW_IDX[birb])[0]
+                payload["level"] = {"level": level, "raw": raw}
+                history.log(f"manual: {key} {action} — {msg} (уровень {level} мм, raw {raw})")
+            else:
+                history.log(f"manual: {key} {action} — {msg}")
             self._send(200, payload)
         except Exception as e:
-            history.log(f"manual: {key} {action} — ОШИБКА: {type(e).__name__}: {e}")
+            err = f"manual: {key} {action} — ОШИБКА: {type(e).__name__}: {e}"
+            history.log(err)
+            # ошибки — и в очередь почты (видно и в /mail, и в письме)
+            try:
+                mail_queue.enqueue(text=err)
+            except Exception:
+                pass
             self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
         finally:
             release(birb)

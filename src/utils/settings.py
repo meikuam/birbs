@@ -46,6 +46,13 @@ mail = {
     "queue_check_interval": float(os.environ.get("BIRBS_MAIL_QUEUE_CHECK_INTERVAL", "5")),
 }
 
+# "Дополнительная камера" (src/birbs_app.py): reverse-прокси
+# /extra-camera[/...] -> target[/...] (только для залогиненных).
+proxy = {
+    "target": os.environ.get("BIRBS_PROXY_TARGET", "http://192.168.0.140"),
+    "timeout": float(os.environ.get("BIRBS_PROXY_TIMEOUT", "30")),
+}
+
 # Конфиг приложения (src/birbs_app.py): файл с параметрами автоматики и камер.
 config = {
     "file": os.environ.get("BIRBS_CONFIG_FILE") or str(project_root() / "config.json"),

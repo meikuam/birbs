@@ -42,6 +42,21 @@ camera_mail_logging = CameraMailLogging(
 
 
 
+def _water_info(birb_id: str) -> str:
+    """Уровень воды для лога: нормализованный + raw-регистр.
+
+    Ошибка чтения датчика — текстом, не падением автоматики.
+    """
+    raw_idx = {"pek": 3, "pop": 2}  # raw-регистры: 0x09 pek, 0x08 pop
+    try:
+        d = birbs.pek_drinker if birb_id == "pek" else birbs.pop_drinker
+        level = d.water_sensor.level
+        raw = birbs.water_level.level(raw_idx[birb_id])[0]
+        return f"уровень {level} мм (raw {raw})"
+    except Exception as e:
+        return f"уровень: не удалось прочитать ({type(e).__name__})"
+
+
 async def fill_drinker(birb_id: str, logging_status: bool):
 
     if birb_id == "pek":
@@ -59,7 +74,7 @@ async def fill_drinker(birb_id: str, logging_status: bool):
             await camera_mail_logging.log_stream_frame(
                 birb_id=birb_id,
                 device_type="drinker",
-                alt_text=f"{birb_id} before fill drinker"
+                alt_text=f"{birb_id} before fill drinker — {_water_info(birb_id)}"
             )
 
         logger.info(f"{local_now().time()} {birb_id} drinker fill")
@@ -70,11 +85,12 @@ async def fill_drinker(birb_id: str, logging_status: bool):
                 birbs.pek_drinker.fill()
             elif birb_id == "pop":
                 birbs.pop_drinker.fill()
-        except (TimeoutError, Exception) as e:
+        except Exception as e:
             message = f"{local_now().time()} {birb_id} drinker got error {e}"
             logger.error(message)
-            if logging_status:
-                await camera_mail_logging.log_message(message)
+            # ошибки логируем ВСЕГДА (в историю + очередь почты),
+            # независимо от logging_status
+            await camera_mail_logging.log_message(message)
 
         await asyncio.sleep(5)
 
@@ -82,7 +98,7 @@ async def fill_drinker(birb_id: str, logging_status: bool):
             await camera_mail_logging.log_stream_frame(
                 birb_id=birb_id,
                 device_type="drinker",
-                alt_text=f"{birb_id} after fill drinker"
+                alt_text=f"{birb_id} after fill drinker — {_water_info(birb_id)}"
             )
         return True
     finally:
@@ -98,38 +114,45 @@ async def empty_drinker(birb_id: str, logging_status: bool):
             await camera_mail_logging.log_stream_frame(
                 birb_id=birb_id,
                 device_type="drinker",
-                alt_text=f"{birb_id} before empty drinker"
+                alt_text=f"{birb_id} before empty drinker — {_water_info(birb_id)}"
             )
 
-        logger.info(f"{local_now().time()} {birb_id} empty drinker 1")
-        if birb_id == "pek":
-            birbs.pek_drinker.out_valve.open()
-        elif birb_id == "pop":
-            birbs.pop_drinker.out_valve.open()
+        try:
+            logger.info(f"{local_now().time()} {birb_id} empty drinker 1")
+            if birb_id == "pek":
+                birbs.pek_drinker.out_valve.open()
+            elif birb_id == "pop":
+                birbs.pop_drinker.out_valve.open()
 
-        await asyncio.sleep(30)
+            await asyncio.sleep(30)
 
-        logger.info(f"{local_now().time()} {birb_id} clean drinker 2")
-        if birb_id == "pek":
-            birbs.pek_drinker.fill()
-        elif birb_id == "pop":
-            birbs.pop_drinker.fill()
+            logger.info(f"{local_now().time()} {birb_id} clean drinker 2")
+            if birb_id == "pek":
+                birbs.pek_drinker.fill()
+            elif birb_id == "pop":
+                birbs.pop_drinker.fill()
 
-        await asyncio.sleep(5)
+            await asyncio.sleep(5)
 
-        logger.info(f"{local_now().time()} {birb_id} empty drinker 3")
-        if birb_id == "pek":
-            birbs.pek_drinker.out_valve.open()
-        elif birb_id == "pop":
-            birbs.pop_drinker.out_valve.open()
+            logger.info(f"{local_now().time()} {birb_id} empty drinker 3")
+            if birb_id == "pek":
+                birbs.pek_drinker.out_valve.open()
+            elif birb_id == "pop":
+                birbs.pop_drinker.out_valve.open()
 
-        await asyncio.sleep(30)
+            await asyncio.sleep(30)
+        except Exception as e:
+            message = f"{local_now().time()} {birb_id} drinker got error {e}"
+            logger.error(message)
+            # ошибки логируем ВСЕГДА (в историю + очередь почты),
+            # независимо от logging_status
+            await camera_mail_logging.log_message(message)
 
         if logging_status:
             await camera_mail_logging.log_stream_frame(
                 birb_id=birb_id,
                 device_type="drinker",
-                alt_text=f"{birb_id} after empty drinker"
+                alt_text=f"{birb_id} after empty drinker — {_water_info(birb_id)}"
             )
     finally:
         release(birb_id)
@@ -262,8 +285,8 @@ async def empty_feeder(birb_id: str, logging_status: bool):
         except Exception as e:
             message = f"{local_now().time()} {birb_id} feeder got error {e}"
             logger.error(message)
-            if logging_status:
-                await camera_mail_logging.log_message(message)
+            # ошибки логируем ВСЕГДА (в историю + очередь почты)
+            await camera_mail_logging.log_message(message)
 
 
         await asyncio.sleep(5)
@@ -301,8 +324,8 @@ async def fill_feeder(birb_id: str, feed_amount: int, logging_status: bool):
             except Exception as e:
                 message = f"{local_now().time()} {birb_id} feeder got error {e}"
                 logger.error(message)
-                if logging_status:
-                    await camera_mail_logging.log_message(message)
+                # ошибки логируем ВСЕГДА (в историю + очередь почты)
+                await camera_mail_logging.log_message(message)
 
             await asyncio.sleep(5)
             if logging_status:
