@@ -6,6 +6,9 @@ AutomaticDrinkerUpdater / AutomaticFeederUpdater). Запускать ВМЕСТ
 командой:
   python src/birbs_app.py            (порт из .env BIRBS_WEB_PORT, дефолт 9002)
 
+При старте процесса: сброс поилок — все краны закрываются (безопасное
+состояние после сброса питания, если наполнение/слив оборвалось).
+
 Страницы:
   * логин (логин/пароль из .env), автобан IP при провалах/странных запросах;
     неавторизованным страницы редиректят на страницу логина;
@@ -690,8 +693,15 @@ async function api(path, opts) {{
 function esc(s) {{
   return String(s).replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c]));
 }}
+let mailTimer = null;
 async function loadMail() {{
   const r = await api("/api/mail");
+  if (r.status === 401 || r.status === 403) {{
+    // сессия сгорела (рестарт/выход) — не долбить API по кругу, а на логин
+    if (mailTimer) {{ clearInterval(mailTimer); mailTimer = null; }}
+    location.href = "/";
+    return;
+  }}
   const d = r.data || {{}};
   document.getElementById("mail-status").textContent =
     "в очереди: " + d.pending + " — пачка уходит при " + d.max_messages +
@@ -719,7 +729,7 @@ document.getElementById("mail-flush").onclick = async () => {{
   loadMail();
 }};
 loadMail();
-setInterval(loadMail, 10000);
+mailTimer = setInterval(loadMail, 10000);
 </script>
 </body></html>"""
 
@@ -793,8 +803,12 @@ class Handler(BaseHTTPRequestHandler):
         return auth.valid_session(self._session())
 
     def _reject_auth(self):
-        # несанкционированный доступ (сканер/прозонд API) -> в счётчик неудач
-        self._note_bad()
+        # API без валидной сессии -> 401.
+        # ВАЖНО: НЕ засчитываем в автобан. Страницы шлют пачки API-запросов при
+        # загрузке (/api/auto + /api/cameras), а /mail — каждый 10с. После
+        # рестарта сервиса сессия сгорает, но открытые вкладки сразу начинают
+        # долбить API старым cookie -> бан без причины. В счётчик автобана
+        # идут только неудачные попытки логина (_login) — реальный вектор перебора.
         self._send(401, {"error": "unauthorized"},
                    extra={"Set-Cookie": "session=; Path=/; Max-Age=0"})
 
@@ -1188,10 +1202,33 @@ class Handler(BaseHTTPRequestHandler):
         logger.info("%s %s", self._ip(), fmt % args if args else fmt)
 
 
+def reset_drinker_valves() -> None:
+    """Сброс поилок: закрыть ВСЕ краны (безопасное состояние).
+
+    После сброса питания/падения процесса кран мог остаться открытым
+    (наполнение/слив не завершилось) — при старте закрываем оба на каждой
+    поилке. close() идемпотентен. Сбой одной поилки не останавливает сброс
+    другой.
+    """
+    for birb, drinker in DRINKERS.items():
+        try:
+            drinker.in_valve.close()
+            drinker.out_valve.close()
+        except Exception as e:
+            logger.error(f"reset drinker {birb} valves failed: {e}")
+            continue
+        logger.info(f"reset drinker {birb}: все краны закрыты")
+
+
 # ---------------------------------------------------------------------------
 def main():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+
+    # сброс поилок ПЕРВЫМ делом: краны закрыты, вода не течёт,
+    # потом уже конфиг/автоматика (иначе автоматика может начать наполнять
+    # с открытым краном)
+    reset_drinker_valves()
 
     if settings.web["using_default_password"]:
         logger.warning(
