@@ -57,6 +57,12 @@ class CameraStreamsContianer(metaclass=Singleton):
         for idx, camera_stream in self.camera_streams.items():
             camera_stream.stop()
 
+    def stop_stream(self, device_id: int):
+        """Остановить стрим ОДНОЙ камеры (идемпотентно, stop() безопасен для повторов)."""
+        cam_stream = self.camera_streams.get(device_id)
+        if cam_stream is not None:
+            cam_stream.stop()
+
     def select_stream(self, device_id: int):
         if device_id not in self.device_ids():
             return False

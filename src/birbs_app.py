@@ -9,9 +9,10 @@ AutomaticDrinkerUpdater / AutomaticFeederUpdater). Запускать ВМЕСТ
 Страницы:
   * логин (логин/пароль из .env), автобан IP при провалах/странных запросах;
     неавторизованным страницы редиректят на страницу логина;
-  * Ручное управление: выбор из 4 устройств, видео с его камеры,
-    кнопки (кормушка: покормить/очистить, поилка: налить/слить),
-    уровень воды + ошибки;
+  * Ручное управление: выбор из 4 устройств, кнопка
+    «запустить/остановить стрим» (камера + опрос уровня воды живут только
+    пока стрим запущен — OrangePi не нагружается зря),
+    кнопки (кормушка: покормить/очистить, поилка: налить/слить);
   * Автоматика: редактирование параметров 4 апдейтеров + применить;
   * Камеры: маппинг устройство -> /dev/videoN;
   * Почта (/mail): очередь (изображения + сообщения) + "отправить сейчас";
@@ -374,7 +375,7 @@ const ACTIONS = {
   feeder:  [["feed","покормить"],["empty_box","очистить кормушку"]],
   drinker: [["fill","налить воду"],["empty","слить воду"]],
 };
-let cur = null, lvlTimer = null;
+let cur = null, lvlTimer = null, streaming = false;
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -384,12 +385,9 @@ async function api(path, opts) {
 
 function pick(key) {
   cur = key;
+  stopStream();  // смена устройства сбрасывает стрим и опрос уровня
   const d = DEVICES[key];
   document.querySelectorAll(".dev").forEach(b => b.classList.toggle("sel", b.dataset.key === key));
-  const img = document.getElementById("video");
-  document.getElementById("video-note").classList.add("hidden");
-  img.style.display = "block";
-  img.src = "/api/video/" + key;   // MJPEG
   const act = document.getElementById("actions");
   act.innerHTML = "";
   for (const [a, label] of ACTIONS[d.type]) {
@@ -398,12 +396,42 @@ function pick(key) {
     b.onclick = () => doAction(key, a);
     act.appendChild(b);
   }
+  // уровень воды показываем только во время стрима (опрос не нагружает зря)
   const w = document.getElementById("water");
-  if (d.type === "drinker") {
-    w.classList.remove("hidden");
-    w.dataset.birb = (key === "pek_drinker" ? "pek" : "pop");
+  w.classList.add("hidden");
+  if (d.type === "drinker") w.dataset.birb = (key === "pek_drinker" ? "pek" : "pop");
+}
+
+function startStream() {
+  if (!cur || streaming) return;
+  streaming = true;
+  document.getElementById("stream-btn").textContent = "остановить стрим";
+  document.getElementById("video-note").classList.add("hidden");
+  const img = document.getElementById("video");
+  img.style.display = "block";
+  img.src = "/api/video/" + cur;   // MJPEG
+  img.onerror = () => { if (streaming) stopStream(); };  // камера не дала ни кадра
+  if (DEVICES[cur].type === "drinker") {
+    document.getElementById("water").classList.remove("hidden");
     startLevels();
-  } else { w.classList.add("hidden"); if (lvlTimer) { clearInterval(lvlTimer); lvlTimer = null; } }
+  }
+}
+
+function stopStream() {
+  if (!streaming) return;
+  streaming = false;
+  document.getElementById("stream-btn").textContent = "запустить стрим";
+  const img = document.getElementById("video");
+  img.removeAttribute("src");      // браузер закроет соединение
+  img.style.display = "none";
+  document.getElementById("video-note").classList.remove("hidden");
+  document.getElementById("water").classList.add("hidden");
+  if (lvlTimer) { clearInterval(lvlTimer); lvlTimer = null; }
+  if (cur) fetch("/api/video/" + cur + "/stop", { method: "POST" }).catch(() => {});
+}
+
+function toggleStream() {
+  if (streaming) stopStream(); else startStream();
 }
 
 async function doAction(key, action) {
@@ -513,6 +541,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("logout").onclick = async () => { await api("/logout", { method: "POST" }); location.href = "/"; };
   document.getElementById("save-auto").onclick = saveAuto;
   document.getElementById("save-cameras").onclick = saveCameras;
+  document.getElementById("stream-btn").onclick = toggleStream;
   const devWrap = document.getElementById("devices");
   for (const [key, d] of Object.entries(DEVICES)) {
     const b = document.createElement("button");
@@ -533,11 +562,11 @@ document.addEventListener("DOMContentLoaded", () => {
 </header>
 <main>
   <section class="panel">
-    <h2>Ручное управление</h2>
+    <h2>Ручное управление <button id="stream-btn" class="btn">запустить стрим</button></h2>
     <div class="devices" id="devices"></div>
     <div class="video-wrap">
       <img id="video" alt="видео" style="display:none">
-      <div id="video-note" class="note">выбери устройство — пойдёт стрим</div>
+      <div id="video-note" class="note">выбери устройство и нажми «запустить стрим» — так камера и датчики не нагружаются зря</div>
     </div>
     <div id="actions" class="actions"></div>
     <div id="water" class="water hidden"></div>
@@ -867,6 +896,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/logout":
             self._logout()
+        elif path.startswith("/api/video/") and path.endswith("/stop"):
+            # явная остановка камеры (кнопка «остановить стрим»)
+            self._video_stop(path[len("/api/video/"):-len("/stop")])
         elif path.startswith("/extra-camera"):
             # прокси: страница по другой стороне может и POST шлать
             self._proxy()
@@ -1069,11 +1101,24 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             # клиент отключился / камера умерла. Останавливаем ТОЛЬКО этот стрим:
             # stop_streams() (все) мог бы убить только что запущенный при переключении
-            # новый стрим. stop() идемпотентен — повторный вызов безопасен.
+            # новый стрим. stop_stream() идемпотентен — повторный вызов безопасен.
             try:
-                container.camera_streams[cam].stop()
+                container.stop_stream(cam)
             except Exception:
                 pass
+
+    def _video_stop(self, key):
+        dev = DEVICES.get(key)
+        if dev is None:
+            self._send(404, {"error": "no such device"})
+            return
+        cam = dev["camera"]
+        try:
+            container.stop_stream(cam)  # идемпотентно: остановили — ок, не было — тоже ок
+        except Exception as e:
+            self._send(500, {"ok": False, "error": f"stop failed: {e}"})
+            return
+        self._send(200, {"ok": True})
 
     def _manual(self, rest):
         parts = rest.split("/")
