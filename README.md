@@ -283,3 +283,47 @@ https://github.com/adafruit/Adafruit_CircuitPython_PCA9685/tree/main
 
 
 sudo apt install i2c-tools
+
+
+
+#
+
+# 1) создай сервис
+
+```
+sudo tee /etc/systemd/system/birbs.service > /dev/null <<'EOF'
+[Unit]
+Description=Birbs: automation + web
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amadin
+WorkingDirectory=/home/amadin/develop/birbs
+ExecStartPre=/bin/sleep 10
+ExecStart=/home/amadin/develop/birbs/.venv/bin/python src/birbs_app.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
+EOF
+```
+
+
+# 2) активируй
+
+```
+sudo systemctl daemon-reload
+sudo systemctl enable --now birbs
+```
+
+Полезные команды:
+
+```
+systemctl status birbs        # статус
+journalctl -u birbs -f        # логи в реальном времени
+systemctl is-enabled birbs    # должно быть: enabled
+```
