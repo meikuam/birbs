@@ -1084,11 +1084,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "no such device"})
             return
         cam = dev["camera"]
-        if cam not in container.device_ids():
-            self._send(503, {"error": f"camera {cam} not available"})
+        available = sorted(container.device_ids())
+        if cam not in available:
+            # маппинг указывает на камеру, которая не найдена при старте.
+            # Чинится во вкладке «Камеры» (указать реальную /dev/videoN и сохранить)
+            logger.error(f"video: {key} -> камера {cam} не найдена; доступны: {available}")
+            self._send(503, {"error": f"камера {cam} (маппинг {key}) не найдена; "
+                                      f"доступны: {available} — поправь вкладку «Камеры»"})
             return
         if not container.select_stream(cam):
-            self._send(503, {"error": f"cannot start camera {cam}"})
+            logger.error(f"video: не удалось запустить камеру {cam} для {key}")
+            self._send(503, {"error": f"не удалось запустить камеру {cam}"})
             return
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
