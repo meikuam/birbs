@@ -1093,9 +1093,11 @@ class Handler(BaseHTTPRequestHandler):
     def _proxy(self):
         """Reverse-прокси: /extra-camera[/...] -> settings.proxy['target'][/...].
 
-        Ответ цели стримится в клиент по кускам (работает и с MJPEG —
-        пока цель шлёт кадры, соединение живо). Только для залогиненных
-        (маршрут выше уже проверяет сессию).
+        Ответ цели стримится в клиент по кускам БЕЗ буферинга (аналог nginx
+        proxy_buffering off): read1() отдаёт данные как только они пришли.
+        Важно: read(n) на потоке без Content-Length (MJPEG) блокируется,
+        пока не накопит n байт — видео бы шло кусками и тормозило.
+        Только для залогиненных (маршрут выше уже проверяет сессию).
         """
         import urllib.error
         import urllib.request
@@ -1145,9 +1147,14 @@ class Handler(BaseHTTPRequestHandler):
                 if k.lower() in PROXY_HOP_HEADERS:
                     continue
                 self.send_header(k, v)
+            # анти-буферинг (аналог nginx proxy_buffering off):
+            # read1() отдаёт данные как только они пришли, а read(n) на потоке
+            # без Content-Length (MJPEG) блокируется, пока не накопит n байт
+            # — видео тогда шло "кусками по 64 КБ" и тормозило.
+            self.send_header("X-Accel-Buffering", "no")  # если встанет nginx
             self.end_headers()
             while True:
-                chunk = resp.read(65536)
+                chunk = resp.read1(65536)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
