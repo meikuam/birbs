@@ -346,3 +346,10 @@ BIRBS_AUDIO_DEVICE=default    # или hw:0,0 / plughw:1,0 из arecord -l
 BIRBS_AUDIO_RATE=44100
 BIRBS_AUDIO_CHANNELS=1
 ```
+
+
+# запуск теста
+
+```
+python3 tests/test_birbs_app.py
+```
